@@ -4,7 +4,7 @@
 #
 # Installs FractalSQL for Apache Druid from an unpacked release bundle on Linux or macOS.
 #
-#   tar -xzf fractalsql-druid-<version>-<os>-<arch>.tar.gz
+#   tar -xzf fractalsql-druid-linux.tar.gz        # macOS: unzip fractalsql-druid-macos.zip
 #   cd fractalsql-druid-<version>
 #   ./install.sh --druid-home /opt/druid
 #

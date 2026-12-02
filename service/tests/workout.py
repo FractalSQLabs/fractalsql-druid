@@ -168,12 +168,9 @@ ok("fractal_sfs_converge_debug", V4)
 ok("fractal_sfs_converge_debug", V4, 10, 8, 2, 3)
 
 # ---- the index tier: the IVF index's plumbing, end to end.
-# The core must carry the IVF maths; when it does not, the one agreed
-# message comes back and that is the documented behaviour, not a failure.
 st, v = call("fractal_index_op", json.dumps({"op": "train_begin", "format": "INT8", "dim": 4, "nlist": 2, "seed": 3}))
-if st != 0 or "does not carry the IVF index" in str(v):
-    print("SKIP the index workout: this build of fractalsql-core does not carry the IVF index")
-else:
+check("the index's trainer is opened", st == 0, (st, v))
+if st == 0:
     document = json.loads(v)
     trainer = document.get("token")
     check("the index's trainer opens", bool(trainer), document)
@@ -434,9 +431,8 @@ if not lenient:
     st, v = call("fractal_version")
     check("the daemon is still up after the workout", st == 0 and v, (st, v))
 
-# The corpus for the fuzzers: every call above, with its function name and arguments, in the
-# format tests/fuzz/fuzz_svc_udf.c reads. It is what the fuzzer starts from, so the first
-# inputs it tries are the ones the product documents.
+# The call corpus: every call above, with its function name and arguments, in the format
+# fuzz_corpus_replay.py reads, so it replays the calls the product documents.
 DUMP = os.environ.get("FSQL_WORKOUT_DUMP_CORPUS")
 if DUMP:
     os.makedirs(DUMP, exist_ok=True)

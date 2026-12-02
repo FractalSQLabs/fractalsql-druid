@@ -8,7 +8,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicReference;
 
-/** fractalsqld for Druid: the FSQ server on the JVM, running the function bodies through JNI. */
+/** fractalsqld for Druid: the FSQ server and the functions it serves. */
 public final class Fsqld {
 
     private static final String CONFIG_ENV = "FRACTALSQL_CONFIG";
@@ -37,12 +37,6 @@ public final class Fsqld {
         }
         final Path path = Path.of(configPath);
 
-        try {
-            Native.load();
-        } catch (UnsatisfiedLinkError e) {
-            System.err.println("fractalsqld: cannot load the native library: " + e.getMessage());
-            return 1;
-        }
         final DaemonConfig cfg;
         try {
             cfg = DaemonConfig.load(path);
@@ -50,10 +44,13 @@ public final class Fsqld {
             System.err.println("fractalsqld: " + e.getMessage());
             return 1;
         }
-        Native.boot();
 
-        if (Native.euid() == 0) {
+        if (Platform.effectiveUid() == 0) {
             Log.error("refusing to run as root: run as the service user (the container image runs it as an unprivileged user)");
+            return 1;
+        }
+        if (!Platform.userIdsReadable(path)) {
+            Log.error("this Java runtime does not give the user id of a connection: use an OpenJDK build");
             return 1;
         }
         if (!cfg.validatePlatform(path) || !cfg.checkProvider()) {
@@ -73,7 +70,10 @@ public final class Fsqld {
             Log.error("cannot listen on " + cfg.socketPath + ": " + e.getMessage());
             return 1;
         }
-        Runtime.getRuntime().addShutdownHook(new Thread(server::stop, "fsq-shutdown"));
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            server.stopAndWait();
+            Log.info("process exiting");
+        }, "fsq-shutdown"));
         server.serve();
         return 0;
     }

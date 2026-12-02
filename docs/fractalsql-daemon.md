@@ -29,8 +29,9 @@ fractalsqld [-c config]
 `FRACTALSQL_CONFIG` in the process environment, then falls back to
 `/etc/fractalsql/fractalsqld.conf`.
 
-`fractalsqld` runs on a Java 17 or newer runtime; the launcher that the
-packages and the bundle install (`fractalsqld`) starts the JVM for you.
+`fractalsqld` is written in Java and runs on a Java 17 or newer runtime; the
+launcher that the packages and the bundle install (`fractalsqld`) starts the
+JVM for you, with any options in `FSQLD_JAVA_OPTS`.
 
 ### Config file
 
@@ -41,10 +42,10 @@ One `key = value` per line, `#` for comments. `socket_path` and
 | --- | --- | --- | --- |
 | `socket_path` | yes | — | A Unix socket path (under ~107 chars). |
 | `hmac_key_file` | yes | — | Path to a file holding a hex-encoded key, shared with the extension's `druid.fractalsql.daemon_hmac_key_file`. Generate one with `openssl rand -hex 32`. |
-| `log_file` | no | stderr | Where log lines go. |
+| `log_file` | no | — | Accepted and not used: log lines go to stderr, where the service manager or the container runtime collects them. |
 | `max_connections` | no | `64` | Concurrent client connections (the extension in each Druid process, `fsqlctl`, or both). |
 | `idle_timeout_secs` | no | `300` | A connection idle this long is closed. |
-| `allowed_uids` | no | the daemon's own uid | Comma-separated list of uids allowed to connect (checked via `SO_PEERCRED`/`getpeereid`). Set this to the uid Druid runs as. |
+| `allowed_uids` | no | the daemon's own uid | Comma-separated list of up to 16 numeric uids allowed to connect, checked against the identity the operating system reports for the socket peer. Set this to the uid Druid runs as. |
 
 ### Provider keys
 
@@ -61,9 +62,14 @@ fallback. All of them reload live with
 `fsqlctl reload` (semantics below); the pushed value reaches the consumer
 on that tier's *next* call.
 
+Most of those fallbacks are the plugin's own `FSQL_REASONING_HTTP_*` names. The
+embedding endpoint and model are `FRACTALSQL_HTTP_EMBED_URL` and
+`FRACTALSQL_HTTP_EMBED_MODEL`, and the text-to-SQL retry budget is
+`FRACTALSQL_TEXT_TO_SQL_MAX_ATTEMPTS`.
+
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
-| `reasoning_plugin` | no | — | Path to the reasoning plugin (`.so`/`.dylib`). Must be an absolute path with no `..` segments. |
+| `reasoning_plugin` | no | — | Path to the reasoning plugin (a `.jar`, with its `.sig` beside it). Must be an absolute path containing no `..`. |
 | `reasoning_url` | no | — | HTTP reasoning endpoint. |
 | `reasoning_token` | no | — | Secret — Bearer token for the reasoning endpoint. |
 | `reasoning_model` | no | — | Model name sent to the reasoning endpoint. |
@@ -71,14 +77,14 @@ on that tier's *next* call.
 | `embed_url` | no | — | Embeddings HTTP endpoint. |
 | `embed_model` | no | — | Model name sent to the embeddings endpoint. |
 | `think` | no | `none` | THINK reasoning-effort knob for hybrid-thinker models (`none`/`off`/`low`/`medium`/`high`/…). See [reasoning-setup.md](reasoning-setup.md). |
-| `think_provider` | no | `openai` | Request shape THINK uses (`openai`, `ollama`, or `anthropic`). |
+| `think_provider` | no | `openai` | Request shape THINK uses (`openai`, `ollama`, `anthropic`, `vllm` or `grok`). |
 | `think_native_url` | no | — | Override URL for the ollama/anthropic native shape. |
 | `think_num_ctx` | no | — | Ollama-native context-window cap. Must be an integer in `1`–`10000000`. |
-| `t2s_max_attempts` | no | `2` | Text-to-SQL GENERATE retry budget, clamped to `1`–`10`. |
+| `t2s_max_attempts` | no | `2` | Text-to-SQL GENERATE retry budget, `1`–`10`. Another value in the file is refused. |
 | `t2s_allowed_statements` | no | `select` | Exactly `select` or `select_insert_update` (the latter permits writes). |
 | `t2s_use_review` | no | off | Add the text-to-SQL REVIEW pass. |
-| `enterprise_lib` | no | — | Path to the FractalSQL Enterprise library. Must be an absolute path with no `..` segments. |
-| `enterprise_ledger_path` | no | — | Ledger file path (opens per operation, so it can be swapped live). Must be an absolute path with no `..` segments. |
+| `enterprise_lib` | no | — | Path to the FractalSQL Enterprise library. Must be an absolute path containing no `..`. |
+| `enterprise_ledger_path` | no | — | Ledger file path (opens per operation, so it can be swapped live). Must be an absolute path containing no `..`. |
 | `enterprise_ledger_key` | no | — | Secret — HMAC-SHA256 ledger key (unset means structural-only validation). |
 | `enterprise_require_signature` | no | on | Refuse to load an enterprise library with no detached signature file. See [enterprise.md](enterprise.md#detached-signature-verification-mandatory-by-default). |
 
@@ -101,8 +107,8 @@ the daemon's group.
 
 The three keys that name a file on disk -- `reasoning_plugin`,
 `enterprise_lib`, `enterprise_ledger_path` -- must hold an **absolute path
-with no `..` segments**. A relative path resolves differently depending on how
-the daemon was started, and a `..` segment makes the path's meaning depend on
+containing no `..`**. A relative path resolves differently depending on how
+the daemon was started, and `..` makes the path's meaning depend on
 the operator's directory tree, so a value that looks harmless in one working
 directory can name a different file in another.
 
@@ -112,7 +118,7 @@ reload -- the running configuration is left untouched -- and the daemon's log
 names the key and the rule:
 
 ```
-provider key reasoning_plugin: must be an absolute path with no '..' segments (got 'relative/plugin.so')
+provider key reasoning_plugin: must be an absolute path with no '..' segments (got 'relative/plugin.jar')
 ```
 
 `fsqlctl reload` then reports `reload failed: provider settings rejected (see
@@ -158,7 +164,7 @@ The refused keys, and why:
 
 | Key | Why a session may not change it |
 | --- | --- |
-| `reasoning_plugin`, `enterprise_lib`, `enterprise_ledger_path` | which code the daemon loads -- a session that could name its own `.so` would run attacker-chosen code as the daemon |
+| `reasoning_plugin`, `enterprise_lib`, `enterprise_ledger_path` | which code the daemon loads -- a session that could name its own jar would run attacker-chosen code as the daemon |
 | `reasoning_url`, `embed_url`, `think_native_url` | where the daemon's outbound traffic (and its bearer token) goes -- a session that could re-point the URL could exfiltrate the operator's token |
 | `reasoning_token`, `enterprise_ledger_key` | the operator's own credentials -- a session never reads or replaces them |
 | `reasoning_allow_plaintext`, `enterprise_require_signature` | transport-posture flags the operator set deliberately |
@@ -170,9 +176,9 @@ A secret's value is never returned: `fractal_config_get` reports
 A session may hold **several** overrides at once -- `think` and `think_num_ctx`
 together, say. The overlay keeps one entry per session, so every override a
 session holds reads back, `fractal_config_list` shows all of them, and
-`fractal_config_reset` drops all of them: there is no way for an override to be
-accepted and then be invisible, and no way for a reset to report a clean
-session that still holds one.
+`fractal_config_reset` drops all of them. The daemon keeps the overrides of 256
+sessions: when a 257th sets one, the session that set its first override longest
+ago loses its overrides. A value may be up to 8,191 bytes.
 
 **This surface is not a boundary.** The functions above are a full-power
 SQL surface: a caller that can run `SELECT fractal_config_get(...)` reads
@@ -184,15 +190,13 @@ MCP plugin's own configuration tools, which refuse the enterprise tier's keys
 by name on the read path. Druid's own authorizer decides who may run SQL at
 all.
 
-**How the override reaches the plugin.** The model and THINK overrides are
-published into the process environment the reasoning plugin reads, and the
-plugin reads its own configuration ONCE -- when it is loaded -- and bakes it
-into the loaded instance. So a tier republishes its settings (plus the
-session's overrides) before every dispatch and compares a fingerprint of the
-bridge environment against the one the live instance was loaded with; when
-they differ, the tier reloads the plugin and the override takes effect on that
-call. `t2s_max_attempts` and `t2s_use_review` are read by the engine on every
-call, so those two take effect immediately.
+**How the override reaches the plugin.** The daemon creates each tier's provider
+instance from a map of its settings plus the session's overrides, and the
+provider reads that map once, when it is created. Before every dispatch the
+daemon compares the settings the call needs with those of the live instance;
+when they differ, it creates a new instance and the override takes effect on
+that call. `t2s_max_attempts` and `t2s_use_review` are read on every call, so
+those two take effect immediately.
 
 **The cost of that.** Each tier holds ONE plugin instance, shared by every
 session. Two sessions asking for different models make the tier reload the
@@ -212,11 +216,43 @@ druid.fractalsql.daemon_timeout_ms=300000
 
 These are operator settings: a request's query context cannot change them.
 
-Three more operator settings: `druid.fractalsql.agent_use_index` (`off` by default; `on`; `auto` is for a calibrated index, which this host does not produce yet, so it scans exactly like `off`), and `druid.fractalsql.agent_context_row_bytes` (default 8192). With it on, it makes the nearest-row agents
+`druid.fractalsql.auto_execute` (`on` by default; `off`; `strict`) limits what a request to run model-written SQL may do; see [Running generated SQL](text-to-sql-setup.md#running-generated-sql).
+
+Two more operator settings: `druid.fractalsql.agent_use_index` (`off` by default; `on`; `auto`, which uses an index only when it is ready, calibrated and covers at least `agent_index_min_rows` rows), and `druid.fractalsql.agent_context_row_bytes` (default 8192). With it on, it makes the nearest-row agents
 (`fractal_agent_route_task`, `fractal_agent_outlier_intercept`, `fractal_agent_schedule_workload`) search through a
 `fractal_index` when one covers the table and column (see [api-agency.md](api-agency.md#route-task-fractal_agent_route_task)).
 Which Druid processes need a daemon at all, and how a multi-host cluster lays
 them out, is in [Druid integration](druid-integration.md#25-where-the-daemon-runs).
+
+## Memory
+
+The daemon takes requests of up to 80 MiB, and a search over a corpus given as
+text needs about five times the request's size in Java heap while it runs. So the
+heap decides what it can serve:
+
+| Heap | Largest request |
+| --- | --- |
+| 128 MiB | 22 MiB |
+| 256 MiB | 48 MiB |
+| 358 MiB | 68 MiB |
+| 416 MiB or more | 80 MiB (the protocol's limit) |
+
+The daemon logs its figure at start (`heap 716 MiB, requests up to 80 MiB`).
+Large requests that arrive together take turns for the memory instead of running
+out of it. A request too large for the heap is answered with a limit error that
+says so, and the connection stays usable. Requests of 1 MiB or less, which is
+nearly all of Druid's, are not counted.
+
+| Where it runs | Heap | To change it |
+| --- | --- | --- |
+| Container with a memory limit | 70% of the limit, leaving at least 128 MiB for the rest of the JVM. Below 256 MiB the container does not start. | the container's limit, or `FSQLD_JAVA_OPTS=-Xmx...` |
+| Container without a limit | the JVM's default, a quarter of the host's memory | `FSQLD_JAVA_OPTS=-Xmx...` |
+| Linux packages and the bundle | 1 GiB | `FSQLD_HEAP`, for example `Environment=FSQLD_HEAP=2g` in the service unit |
+
+In a container allow for about 128 MiB beside the heap. Both launchers select
+the G1 collector, which on a small container answers several times as many calls
+a second as the collector the JVM picks by itself; name another one in
+`FSQLD_JAVA_OPTS` to replace it.
 
 ## Running it as a service
 
@@ -238,9 +274,10 @@ extension reconnects to the daemon lazily on the next call, with no explicit
 
 ## `fsqlctl`
 
-`fsqlctl` is a standalone control-plane CLI: it speaks the wire protocol
-directly, with no Druid, no extension, and no core header — just the
-protocol headers in `service/protocol/`.
+`fsqlctl` is the daemon's control-plane command line. It is a small program in
+the daemon's own jar that needs only a Java 17 or newer runtime: no Druid and no
+extension. It shares no protocol code with the daemon, so it also serves as a
+check of the protocol.
 
 ```
 fsqlctl [-s socket] [-k keyfile] COMMAND [ARGS...]
@@ -252,7 +289,8 @@ fsqlctl [-s socket] [-k keyfile] COMMAND [ARGS...]
 | `-k keyfile` | `/etc/fractalsql/hmac.key` | `FSQLCTL_KEY` |
 
 `fsqlctl` ships in the release bundle and in the `.deb`/`.rpm` (`/usr/bin/fsqlctl`),
-and builds from the service tree with `make -C service all`.
+and builds from the service tree with `make -C service all`. Each run starts a Java process (about 40 MB for a fraction of a second);
+`FSQLCTL_JAVA_OPTS` adds options to it.
 
 ### Commands
 
@@ -269,13 +307,13 @@ and builds from the service tree with `make -C service all`.
   fsqlctl call fractal_vector_norm '[3,4]'
   ```
 - **`cancel HANDLE_ID`** — cooperatively cancels a call: an in-flight call
-  that is running in-repo code (the text/CSV parsers and the analytic
-  loops in the adapter layer) stops at its next loop boundary and reports
+  that is in the daemon's own code (the text/CSV parsers and the analytic
+  and index loops) stops at its next loop boundary and reports
   an "interrupted" error, and the handle's next call fails with `ERR_BUSY`
   (the mark is one-shot — the following call runs normally). Code inside
-  the vendored core archive can't be interrupted this way; those calls run
-  to completion. Find a handle's id in the daemon's log or via
-  `fsqlctl`'s `call` output.
+  the engine can't be interrupted this way; those calls run to completion. A handle belongs to the client
+  that opened it, and `fsqlctl call` closes its handle before returning, so this
+  command serves clients that speak the protocol and know their handle's id.
 - **`reload`** — tells the daemon to re-read its config file. The swap is
   all-or-nothing: an unparseable file or one that changes `socket_path` or
   `hmac_key_file` (both are read once by clients, so applying them live
@@ -292,8 +330,8 @@ and builds from the service tree with `make -C service all`.
   `t2s_allowed_statements` anything but `select` or
   `select_insert_update`, `think_num_ctx` outside `1`–`10000000`, and
   empty values are each refused by name (the environment fallback, by
-  contrast, stays
-  silent-clamping, as before). Two deliberate exceptions: `enterprise_lib`
+  contrast, falls back
+  to the default of 2 when it is out of range). Two deliberate exceptions: `enterprise_lib`
   cannot be changed live *while an enterprise library is already loaded* —
   the reload is refused with a message that names the currently loaded
   library; restart the daemon to change it (changes while nothing is
@@ -347,16 +385,17 @@ The extension classifies every function into three retry tiers (defined in
 `service/protocol/functions.def`) and handles transport failures itself,
 with no application-visible error unless every attempt fails:
 
-- **Pure functions (55)** — Vector, Dimension, Search, Portfolio, Topology
+- **Pure functions (56)** — Vector, Dimension, Search, Portfolio, Topology
   and the read-only Analytics/ledger readers. Safe to just re-run: the
   extension retries across a fresh connection.
-- **Stateful functions (15)** — Diversify control, sessions, config
+- **Stateful functions (16)** — Diversify control, sessions, config
   overrides, Feedback, the Enterprise ledger/audit mutators. Re-executing
   could double-write the ledger or corrupt state, so the extension resends
   *once* with an idempotency token and the daemon *replays* the
   already-computed result from its response cache instead of running the call
   a second time. The token is drawn fresh for each call and survives the
-  reconnect (the cache is keyed by token, not by connection).
+  reconnect (the cache is keyed by token, not by connection, and replays only
+  to the user that made the call).
 - **Expensive functions (4)** — `fractal_reason`, `fractal_embed` and the
   text-to-sql generation/review functions. Deterministic but costly:
   no automatic retry; the error surfaces and it's your call. The one
@@ -386,40 +425,31 @@ connection; one after it was sent follows the retry tiers above.
 ### What happens when a call runs too long
 
 `fsqlctl cancel HANDLE_ID` (above) cooperatively stops a running call:
-adapter-layer loops poll a cancellation flag at element/row boundaries and
+the daemon's own loops poll a cancellation flag at element/row boundaries and
 unwind with an "interrupted" error, and the handle's next call is refused
-with `ERR_BUSY`. This is best-effort by design — loops inside the vendored
-core archive (the search swarm among them) run to completion — and Druid's
+with `ERR_BUSY`. This is best-effort by design — loops inside the engine
+(the search swarm among them) run to completion — and Druid's
 own query cancellation cannot reach the daemon. The extension's
 `druid.fractalsql.daemon_timeout_ms` (default 300000) bounds how long a Druid
 query thread waits for a reply.
 
-### The embedding queue's own retry logic
+### The embedding queue's retries
 
-The vectorizer's pull-based queue has its own retry mechanism, independent
-of the above, because an automated pipeline can't just surface an error to
-a human and wait:
-
-- A row whose embedding call failed goes back to `pending` (not `failed`)
-  with its `attempts` counter incremented and the error recorded. The next
-  `process_queue` call claims it again.
-- Permanent problems (permission errors, an unreadable source row, a failed
-  write-back) fail the row immediately — these aren't retried, since
-  trying again won't change the outcome.
-- Each vectorizer has a retry budget (`options.max_attempts`, default 3).
-  A row that exhausts it is marked `failed` for good. See
-  [`vectorizer-setup.md`](vectorizer-setup.md) for the full configuration.
+The vectorizer runs in the Druid process, not in the daemon. A row whose
+embedding or write failed is recorded in the vectorizer's status and picked up
+by the next `process_queue` call; there is no attempt limit. See
+[`vectorizer-setup.md`](vectorizer-setup.md).
 
 ### Known limits
 
 A few things are deliberately outside what the daemon can do, and it's
 worth knowing where the boundaries are:
 
-- **Cancellation stops at the vendored core.** `fsqlctl cancel` cooperatively
-  interrupts calls running in the adapter layer (the text/CSV parsers and
+- **Cancellation stops at the engine.** `fsqlctl cancel` cooperatively
+  interrupts calls running in the daemon's own code (the text/CSV parsers and
   the per-element analytic loops), but calls already running inside the
-  vendored core archive's own code (the search swarm among them) run to
-  completion, and the cancel mark applies to whatever comes next.
+  engine (the search swarm among them) run to completion, and the cancel mark
+  applies to whatever comes next.
 - **Reload never loads, and two provider edges stay static.** Provider
   settings reload live (`fsqlctl reload` reads them from the config; see
   the `reload` command), but a reload never performs the plugin or

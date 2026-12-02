@@ -14,7 +14,7 @@ The embedding sync runs on your broker, with the model reached through `fractals
 
 To enable automated embeddings, the following configuration is required (Community edition, no separate tier or license needed). The settings live in `fractalsqld.conf`, beside the broker (see [reasoning-setup.md](reasoning-setup.md)); the extension only needs to reach the service.
 
-1. **Reasoning Plugin**: the `reasoning_plugin` key must point at the compiled `fractalsql-reasoning-http` plugin (`reasoning_plugin = /opt/fractalsql/fractalsql-reasoning-http.so` — see [reasoning-setup.md](reasoning-setup.md)).
+1. **Reasoning Plugin**: the `reasoning_plugin` key must point at the `fractalsql-reasoning-http` plugin (`reasoning_plugin = /opt/fractalsql/fractalsql-reasoning-http.jar` — see [reasoning-setup.md](reasoning-setup.md)).
 2. **Embeddings Endpoint**: the `embed_url` key must be set to your provider's **embeddings** endpoint. This is a distinct path from the chat endpoint (e.g., `/v1/embeddings` vs `/v1/chat/completions`).
 3. **Embedding Model**: the `embed_model` key specifies the purpose-trained model. If left unset, the plugin defaults to `text-embedding-3-small`. **Important**: Never reuse a chat model for embeddings; they are mathematically distinct tasks.
 
@@ -42,7 +42,7 @@ PARTITIONED BY ALL;
 *Druid difference:* Druid has no typed column of fixed width, so a `fractal_vector(n)`-style column type with built-in **dimension-drift protection** (rejecting a 384-dim vector written into a 1536-dim column) has no direct counterpart here — a wrong-width vector from a misconfigured model is stored, not rejected. Guard the width when you read it back, e.g. `WHERE fractal_vector_dims("embedding") = 1536`.
 
 ### 2. Create the Vectorizer
-Druid has no triggers, so the vectorizer registers the datasource and a **backfill job** finds the rows still missing an embedding and writes them to the companion datasource with MSQ. The source and embedding columns must exist, and the id column is required: it is how an embedding finds its row.
+Druid has no triggers, so the vectorizer registers the datasource and a **backfill job** finds the rows still missing an embedding and writes them to the companion datasource with MSQ. The source column must exist. The embedding column is the name the vectorizer writes in the companion datasource, which it creates. The id column is required: it is how an embedding finds its row.
 
 ```sh
 curl -s -X POST http://localhost:8082/fractalsql/vectorizer \
@@ -251,8 +251,8 @@ one only if your own ingestion SQL calls `fractal_embed` or `fractal_reason` per
 call the vectorizer on a broker that has a daemon; the registry is node-local (below).
 
 ### Crash Safety & Authorization
-- **Atomic Recovery**: each batch is written with a single MSQ `INSERT`. If the process stops mid-batch, nothing from that batch is written, and the rows remain `pending` for the next run.
-- **Sovereign Authorization**: The registry is node-local, so a vectorizer never leaks between nodes. The writes run as the node's own MSQ tasks; give the identity that reaches `/fractalsql/vectorizer` only the datasources it should embed.
+- **Recovery**: the rows of one `process_queue` call that go to the same datasource are written with one MSQ `INSERT`. A row counts as done only after that write succeeds; if the write fails, or the process stops first, the rows are embedded again by a later call.
+- **Sovereign Authorization**: The registry is node-local, so a vectorizer never leaks between nodes. On a cluster with authentication, changing a vectorizer or processing its queue needs `CONFIG WRITE` on the resource `fractalsql`, and the MSQ tasks it writes with carry the caller's credentials. A cluster without authentication applies no such limit.
 - **Identifier Safety**: All table and column names are validated (alphanumerics + underscore per segment) and double-quoted before interpolation to prevent SQL injection.
 
 ---
@@ -261,8 +261,10 @@ call the vectorizer on a broker that has a daemon; the registry is node-local (b
 
 - **Text Chunking**: Current version sends the full text of the column to the provider. For documents exceeding model context limits, we recommend pre-chunking into a separate "chunks" table.
 - **Spend Caps**: Rate capping is based on call count, not dollar cost.
-- **Automatic Retries**: Failed rows are not retried automatically; they must be reset to `pending` by the administrator.
-- **Backfill Batching**: Initial backfill for very large tables (millions of rows) happens in a single transaction.
+- **Retries**: there is no attempt limit. A row whose embedding or write failed is picked up again by the next `process_queue` call.
+- **Registry**: vectorizers are kept in memory on the node that created them. After a restart, create them again; rows already embedded are not embedded twice.
+- **Index upkeep**: with `options.index_ensure` (off by default), a `fractal_index` that already exists on the embeddings datasource is brought up to date at the start of the next `process_queue` call.
+- **Backfill Batching**: each call embeds at most `batch_size` rows per vectorizer, so a large backfill takes many calls.
 
 ---
 

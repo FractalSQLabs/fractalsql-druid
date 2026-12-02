@@ -158,7 +158,8 @@ final class FakeDaemon implements AutoCloseable {
                         final ByteBuffer ib = ByteBuffer.allocate(14).order(ByteOrder.LITTLE_ENDIAN);
                         ib.put((byte) 2).put((byte) 0).putInt(8).putLong(fi);
                         body = ib.array();
-                    } else if (nullReply) {
+                    } else if (nullReply || own == null && "fractal_t2s_check_allowlist".equals(fn)) {
+                        // the statement check answers NULL for "may run", unless a test sets a reason
                         b.put((byte) 1).put((byte) 1).putInt(0);
                     } else {
                         b.put((byte) 1).put((byte) 0).putInt(out.length).put(out);

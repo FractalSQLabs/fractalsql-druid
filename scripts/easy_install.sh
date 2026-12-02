@@ -12,7 +12,7 @@
 #
 # Usage (a Druid you want the extension copied into, or a package you already downloaded):
 #   ./scripts/easy_install.sh --druid-home /opt/druid
-#   ./scripts/easy_install.sh --from-file ./fractalsql-druid-amd64.deb
+#   ./scripts/easy_install.sh --from-file ./fractalsql-druid.deb
 #
 # Flags (all optional; anything you omit is asked, or defaulted with --yes):
 #   --version <X.Y.Z>     release to install (default: this script's own)
@@ -127,12 +127,7 @@ confirm() {
 }
 
 # --- platform ---------------------------------------------------------------
-OS="$(uname -s)"; MACH="$(uname -m)"
-case "${MACH}" in
-    x86_64|amd64)  ARCH=amd64 ;;
-    aarch64|arm64) ARCH=arm64 ;;
-    *) die "unsupported architecture '${MACH}' (the extension is built for amd64 and arm64)" ;;
-esac
+OS="$(uname -s)"; MACH="$(uname -m)"   # MACH is only shown in the log: the package is the same on every CPU
 case "${OS}" in
     Linux|Darwin) ;;
     *) die "unsupported OS '${OS}' (Apache Druid runs on Linux and macOS)" ;;
@@ -180,9 +175,9 @@ if [[ -n "${FROM_FILE}" ]]; then
     PKG="${FROM_FILE}"
     ok "using ${PKG}"
 else
-    if   [[ "${OS}" == "Darwin" ]]; then asset="fractalsql-druid-macos-${ARCH}.zip"
-    elif [[ -n "${pm}" ]];          then asset="fractalsql-druid-${ARCH}.${pm}"
-    else                                 asset="fractalsql-druid-linux-${ARCH}.tar.gz"; fi
+    if   [[ "${OS}" == "Darwin" ]]; then asset="fractalsql-druid-macos.zip"
+    elif [[ -n "${pm}" ]];          then asset="fractalsql-druid.${pm}"
+    else                                 asset="fractalsql-druid-linux.tar.gz"; fi
     log "Downloading ${asset}"
     if [[ "${DRY_RUN}" -eq 1 ]]; then
         printf "  [dry-run] curl -fsSL --proto '=https' -o %s %s/%s\n" "${asset}" "${URL_BASE}" "${asset}"

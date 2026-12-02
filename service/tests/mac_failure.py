@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Daniel Gardiner d/b/a FractalSQLabs
-"""Frame authentication needs no allocation, and a forged frame is refused whatever the allocator does.
+"""A forged frame is refused and a genuine one answered.
 
 usage: mac_failure.py SOCKET KEYFILE PAYLOAD_LEN
-The daemon runs with fail_size_preload.so and FSQL_FAIL_SIZE = 32 + PAYLOAD_LEN, so a buffer of the size the daemon used to
-allocate to authenticate a PAYLOAD_LEN-byte request fails. Before the fix the daemon zeroed the expected tag in that case,
-so a frame carrying an all-zero tag was accepted and answered. Now the tag is computed without a buffer: the forged frame is
-refused and the genuine one is answered, exactly as without the failure.
+A frame carrying an all-zero tag is refused at two payload sizes, PAYLOAD_LEN and one byte more, and the same frames
+with their real tags are answered.
 """
 import sys
 
@@ -35,8 +33,8 @@ def refused(bad_tag, size):
         c.close()
 
 
-check("a forged (all-zero tag) frame is refused when its authentication buffer cannot be allocated", refused(True, plen))
-check("a genuine frame of that size is answered (authentication allocates nothing)", not refused(False, plen))
-check("a forged frame of another size is refused as always", refused(True, plen + 1))
+check("a forged (all-zero tag) frame is refused", refused(True, plen))
+check("a genuine frame of that size is answered", not refused(False, plen))
+check("a forged frame of another size is refused", refused(True, plen + 1))
 check("a genuine frame of another size is answered", not refused(False, plen + 1))
 sys.exit(1 if failures else 0)

@@ -7,7 +7,7 @@ usage: think.py SOCKET KEYFILE REQUEST_LOG VARIANT
   VARIANT names the think settings the daemon was started with: unset, none, medium, off, ollama, anthropic, vllm, grok.
 
 The effort applies to fractal_reason and to text-to-SQL's generate and review steps, never to fractal_embed. The check is on the
-request body the provider receives, so it holds for both daemons.
+request body the provider receives.
 """
 import json
 import sys

@@ -7,6 +7,7 @@ package com.fractalsqlabs.fractalsql.daemon;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
@@ -94,6 +95,32 @@ final class DaemonConfig {
         return value;
     }
 
+    /**
+     * The paths the configuration holds, checked against the platform's own rules. A path the
+     * platform cannot hold is a configuration that cannot be used, and refusing it here is a
+     * documented refusal rather than an exception from wherever the path is used.
+     */
+    private void checkPaths() throws ConfigException
+    {
+        final String[][] paths = {
+            {"socket_path", socketPath},
+            {"hmac_key_file", keyPath},
+            {"log_file", logPath},
+            {"enterprise_lib", enterpriseLib},
+            {"enterprise_ledger_path", enterpriseLedgerPath},
+        };
+        for (final String[] p : paths) {
+            if (p[1].isEmpty()) {
+                continue;
+            }
+            try {
+                Path.of(p[1]);
+            } catch (InvalidPathException refused) {
+                throw new ConfigException("config: the value of " + p[0] + " is not a usable path");
+            }
+        }
+    }
+
     /** A boolean reads like the matching environment variable: empty and 0 are false, and so are false, off and no. */
     static boolean truthy(String v)
     {
@@ -102,6 +129,28 @@ final class DaemonConfig {
         }
         final String lower = v.toLowerCase(java.util.Locale.ROOT);
         return !(lower.equals("false") || lower.equals("off") || lower.equals("no"));
+    }
+
+    /** The text without the leading and trailing characters named. */
+    private static String trim(String s, String leading, String trailing)
+    {
+        int from = 0;
+        int to = s.length();
+        while (from < to && leading.indexOf(s.charAt(from)) >= 0) {
+            from++;
+        }
+        while (to > from && trailing.indexOf(s.charAt(to - 1)) >= 0) {
+            to--;
+        }
+        return s.substring(from, to);
+    }
+
+    /** The number a value starts with, within an int; 0 when it starts with none. */
+    private static int leadingNumber(String v)
+    {
+        final byte[] b = v.getBytes(StandardCharsets.UTF_8);
+        final long n = Parse.strtoll(b, 0, b.length).value();
+        return (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, n));
     }
 
     private static long lenient(String v)
@@ -113,11 +162,22 @@ final class DaemonConfig {
         }
     }
 
+    /** A numeric user id. Anything else is refused: guessing could admit a user nobody named. */
+    private static int userId(String text) throws ConfigException
+    {
+        final long id = lenient(text);
+        if (id < 0 || id >= 0xffffffffL) {
+            throw new ConfigException("config: allowed_uids: not a user id: '" + text + "'");
+        }
+        return (int) id;
+    }
+
     static DaemonConfig load(Path path) throws ConfigException
     {
-        final List<String> lines;
+        final String[] lines;
         try {
-            lines = Files.readAllLines(path, StandardCharsets.UTF_8);
+            // Decoded leniently: a stray byte in a comment must not stop the daemon.
+            lines = new String(Files.readAllBytes(path), StandardCharsets.UTF_8).split("\n");
         } catch (IOException e) {
             throw new ConfigException("cannot read config " + path);
         }
@@ -127,8 +187,12 @@ final class DaemonConfig {
             if (eq < 0 || line.startsWith("#")) {
                 continue;
             }
-            final String k = line.substring(0, eq).strip();
-            final String v = line.substring(eq + 1).strip();
+            final String k = trim(line.substring(0, eq), " \t", " \t");
+            // A tab at the end of a value is part of it.
+            final String v = trim(line.substring(eq + 1), " \t", " \r\n");
+            if (v.indexOf('\0') >= 0) {
+                throw new ConfigException("config: the value of '" + k + "' contains a zero byte");
+            }
             c.set(k, v);
         }
         if (c.socketPath.isEmpty() || c.keyPath.isEmpty()) {
@@ -138,7 +202,7 @@ final class DaemonConfig {
             throw new ConfigException("config: socket_path is too long for a Unix socket");
         }
         if (c.allowedUids.isEmpty()) {
-            c.allowedUids.add(Native.euid());
+            c.allowedUids.add(Platform.effectiveUid());
         }
         if (c.maxConnections <= 0 || c.maxConnections > MAX_CONNECTIONS_LIMIT) {
             throw new ConfigException("config: max_connections must be in [1," + MAX_CONNECTIONS_LIMIT + "]");
@@ -146,6 +210,7 @@ final class DaemonConfig {
         if (c.idleTimeoutSecs <= 0) {
             throw new ConfigException("config: idle_timeout_secs must be positive");
         }
+        c.checkPaths();
         c.key = loadKey(c.keyPath);
         return c;
     }
@@ -156,8 +221,8 @@ final class DaemonConfig {
             case "socket_path" -> socketPath = limited(k, v, 256);
             case "hmac_key_file" -> keyPath = limited(k, v, 512);
             case "log_file" -> logPath = limited(k, v, 512);
-            case "max_connections" -> maxConnections = (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, lenient(v)));
-            case "idle_timeout_secs" -> idleTimeoutSecs = (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, lenient(v)));
+            case "max_connections" -> maxConnections = leadingNumber(v);
+            case "idle_timeout_secs" -> idleTimeoutSecs = leadingNumber(v);
             case "allowed_uids" -> {
                 for (String tok : v.split(",")) {
                     final String t = tok.strip();
@@ -167,14 +232,14 @@ final class DaemonConfig {
                     if (allowedUids.size() >= MAX_ALLOWED_UIDS) {
                         throw new ConfigException("config: too many allowed_uids");
                     }
-                    allowedUids.add((int) Long.parseLong(t));
+                    allowedUids.add(userId(t));
                 }
             }
             case "reasoning_plugin" -> { reasoningPlugin = limited(k, v, 512); present |= P_PLUGIN; }
             case "reasoning_url" -> { reasoningUrl = limited(k, v, 512); present |= P_URL; }
             case "reasoning_token" -> { reasoningToken = limited(k, v, 1024); present |= P_TOKEN; }
             case "reasoning_model" -> { reasoningModel = limited(k, v, 128); present |= P_MODEL; }
-            case "reasoning_allow_plaintext" -> { reasoningAllowPlaintext = truthy(v); present |= P_PLAINTEXT; }
+            case "reasoning_allow_plaintext" -> { reasoningAllowPlaintext = truthy(v.strip()); present |= P_PLAINTEXT; }
             case "embed_url" -> { embedUrl = limited(k, v, 512); present |= P_EMBED_URL; }
             case "embed_model" -> { embedModel = limited(k, v, 128); present |= P_EMBED_MODEL; }
             case "think" -> { think = limited(k, v, 64); present |= P_THINK; }
@@ -183,11 +248,11 @@ final class DaemonConfig {
             case "think_num_ctx" -> { thinkNumCtx = lenient(v); present |= P_NUM_CTX; }
             case "t2s_max_attempts" -> { t2sMaxAttempts = lenient(v); present |= P_T2S_ATTEMPTS; }
             case "t2s_allowed_statements" -> { t2sAllowedStatements = limited(k, v, 32); present |= P_T2S_ALLOWED; }
-            case "t2s_use_review" -> { t2sUseReview = truthy(v); present |= P_T2S_REVIEW; }
+            case "t2s_use_review" -> { t2sUseReview = truthy(v.strip()); present |= P_T2S_REVIEW; }
             case "enterprise_lib" -> { enterpriseLib = limited(k, v, 512); present |= P_ENT_LIB; }
             case "enterprise_ledger_path" -> { enterpriseLedgerPath = limited(k, v, 1024); present |= P_ENT_LEDGER_PATH; }
             case "enterprise_ledger_key" -> { enterpriseLedgerKey = limited(k, v, 1024); present |= P_ENT_LEDGER_KEY; }
-            case "enterprise_require_signature" -> { enterpriseRequireSignature = truthy(v); present |= P_ENT_REQUIRE_SIG; }
+            case "enterprise_require_signature" -> { enterpriseRequireSignature = truthy(v.strip()); present |= P_ENT_REQUIRE_SIG; }
             default -> Log.warn("config: unknown key '" + k + "' ignored");
         }
     }
@@ -201,6 +266,8 @@ final class DaemonConfig {
         final String text;
         try {
             text = Files.readString(Path.of(path), StandardCharsets.US_ASCII);
+        } catch (InvalidPathException refused) {
+            throw new ConfigException("the hmac key file " + path + " is not a usable path");
         } catch (IOException e) {
             throw new ConfigException("cannot read the hmac key file " + path);
         }
@@ -291,7 +358,7 @@ final class DaemonConfig {
             if ((present & (Integer) p[0]) == 0) {
                 continue;
             }
-            final String err = Native.validatePath((String) p[1]);
+            final String err = PathRule.refusal((String) p[1]);
             if (err != null) {
                 Log.error("provider key " + p[2] + ": " + err + " (got '" + p[1] + "')");
                 return false;
@@ -313,33 +380,24 @@ final class DaemonConfig {
         return true;
     }
 
-    private String[] strs()
-    {
-        return new String[] {reasoningPlugin, reasoningUrl, reasoningToken, reasoningModel, embedUrl,
-            embedModel, think, thinkProvider, thinkNativeUrl, t2sAllowedStatements, enterpriseLib,
-            enterpriseLedgerPath, enterpriseLedgerKey};
-    }
-
-    private long[] longs()
-    {
-        return new long[] {thinkNumCtx, t2sMaxAttempts};
-    }
-
-    private boolean[] bools()
-    {
-        return new boolean[] {reasoningAllowPlaintext, t2sUseReview, enterpriseRequireSignature};
-    }
-
-    /** Validation plus the consumers' cross-state checks. Changes nothing. */
+    /** Validation plus what the running state rules out. Changes nothing. */
     boolean checkProvider()
     {
-        return validateProvider() && Native.providerCheck(present, strs(), longs(), bools()) == 0;
+        if (!validateProvider()) {
+            return false;
+        }
+        final String refused = Enterprise.refusal(this);
+        if (refused != null) {
+            Log.error(refused);
+            return false;
+        }
+        return true;
     }
 
-    /** Pushes the provider settings into the function bodies. */
+    /** Puts the provider settings in force. */
     boolean applyProvider()
     {
-        if (Native.providerApply(present, strs(), longs(), bools()) != 0) {
+        if (!Enterprise.apply(this)) {
             return false;
         }
         final String[] names = {"reasoning_plugin", "reasoning_url", "reasoning_token", "reasoning_model",

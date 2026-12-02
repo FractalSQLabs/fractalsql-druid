@@ -75,7 +75,7 @@ Pick by the problem shape, not by the function name.
 | "Rebalance, and compare to the nearest historical allocation?" | `rebalance_sibling` | optimizer + trajectory search → LLM rationale | ✓ |
 | "Give me several distinct good portfolios, not just one?" (enterprise) | `diverse_portfolios` | multimodal optimizer → LLM tradeoff summary | ✓ |
 | "Which sub-agent should handle this incoming task?" | `route_task` | nearest-capability search + budget accounting → LLM rationale | ✓ |
-| "Which node should this workload land on (with vector refinement)?" | `schedule_workload` | `fractal_search_distance` refine + nearest node → LLM rationale | ✓ |
+| "Which node should this workload land on (with vector refinement)?" | `schedule_workload` | table-free refinement + nearest node → LLM rationale | ✓ |
 | "Should I block this proposed action (is it near a known-bad state)?" | `outlier_intercept` | distance-to-bad-state safety barrier → LLM justification | ✓ |
 | "Triage a patient against a cohort + baseline→current drift" | `patient_deterioration_triage` | cohort search + trajectory drift → LLM triage | ✓ |
 | "Ask a natural-language question over my tables" | `data_analyst` | NL→SQL→execute → LLM analysis | ✓ |
@@ -198,8 +198,8 @@ FROM "ag_triage";
 ```
 
 **Notes.** Raises `fractal_agent_anomaly_triage: no rows in …` if the filter
-matches no rows. `baseline_window` must be large enough for DFA (16 is too small
-and returns `rc=-1`; 32 is safe).
+matches no rows. `baseline_window` must be at least 24 for the drift to be measured, and
+the series needs `baseline_window + 24` rows (56 for the default of 32). A shorter series reads as a `threat_score` of 0.
 
 ---
 
@@ -273,7 +273,7 @@ finds the nearest capability. (2) Resolves the returned `doc_id` (the value of t
 (4) `fractal_reason` writes a one-line routing rationale.
 
 **Searching through an index.** Step (1) scans the table exactly by default. With
-`druid.fractalsql.agent_use_index=on` (`true` still means `on`; `auto` scans exactly until this host calibrates an index) in the node's runtime properties, and a
+`druid.fractalsql.agent_use_index=on` (`true` still means `on`; `auto` uses an index only when it is ready and calibrated) in the node's runtime properties, and a
 [`fractal_index`](api-discovery.md) on `cap_table.cap_emb_col` whose id column is `cap_id_col`, it searches through
 the index instead; every distance is still exact, and rows added after the build are scanned exactly. The setting is off by
 default because an index can, rarely, pick a different nearest row than the exact scan, and it is an operator setting: a
@@ -303,7 +303,7 @@ FROM "ag_route";
 ```
 
 **Notes.** Raises `no capability rows in …` if the capability table is empty
-(the agent pre-checks so its message fires before the C primitive's
+(the agent pre-checks so its message fires before the engine's
 `no corpus rows to search`).
 
 ---
@@ -360,6 +360,26 @@ distance 1). If magnitude should count, pass `'l2'`: there, `[0.05,0,0]` sits
 ~0.856 away from the bad pair above and is allowed under the same
 threshold. Raises `no bad-state rows in …` if the history table is empty.
 
+#### Screening a whole table: `outlier_screen`
+
+`POST /fractalsql/agent/outlier_screen` applies the same test to every row of a table of proposed states, without a
+reasoning step.
+
+| Argument | Type | Default | What it is |
+| --- | --- | --- | --- |
+| `proposed_table` | `string` | (none) | the table of proposed states |
+| `state_column` | `string` | (none) | its state vector column |
+| `history_table` | `string` | (none) | your known-bad-state table |
+| `emb_column` | `string` | (none) | the embedding column in that table |
+| `history_id_column` | `string` | `'id'` | the identity column of that table |
+| `id_column` | `string` | (none) | a column of the proposed table, returned as `id` |
+| `label_column` | `string` | (none) | a column of the proposed table, returned as `label` |
+| `threshold` | `float` | `0.5` | intercept if the nearest bad state is within this distance |
+| `metric` | `string` | `'cosine'` | `'cosine'` or `'l2'` |
+
+It returns `{"rows":[{"id":..,"intercepted":..,"metric":..,"distance":..,"doc_id":..},..],"n_proposed":N}`;
+`doc_id` is the known-bad row that was nearest.
+
 ---
 
 ### Recall hybrid: `fractal_agent_recall_hybrid`
@@ -380,7 +400,7 @@ the vector search so `k` is respected within the cohort.
 | `filter_col` | `string` | `NULL` | metadata column to filter on (NULL = no filter, search all) |
 | `filter_val` | `string` | `NULL` | the value to match |
 | `k` | `int` | `5` | how many results |
-| `id_col` | `string` | `'id'` | the column to return as the id (must be an integer key) |
+| `id_col` | `string` | (none) | the column to return as the id (must be an integer key) |
 
 **How it works.** (1) Builds a cohort of row identities from the optional filter. (2)
 `fractal_hybrid_clinical_search` restricts the vector search to that cohort. (3)
@@ -431,7 +451,7 @@ session-global Diversify/Repulsion layer, then runs a repulsion-diverse top-k.
 | `catalog_table` | `string` | (none) | your catalog table |
 | `emb_col` | `string` | (none) | the embedding column |
 | `query_vec` | `vector` | (none) | the query embedding |
-| `k` | `int` | `10` | how many results |
+| `k` | `int` | `3` | how many results |
 | `id_col` | `string` | `'id'` | the column to return as the id (must be an integer key) |
 
 **How it works.** (1) `fractal_diversify_enable()`: session-global repulsion, so
@@ -484,15 +504,15 @@ to synthesize a read of the result. No vertical demo is wired to it.
 | `max_retries` | `int` | `2` | how many correction loops on plan-check failure |
 
 **How it works.** (1) `fractal_sql_agent(question, table_names, max_retries, auto_execute)`:
-NL→SQL, with `auto_execute=1` so the statement is run and `result_json` carries
+NL→SQL, with `auto_execute=1` so the statement is run and `result_rows` carries
 the real row count (or a captured execution-failure reason); with `auto_execute=0`
-the statement is validated but not run and `result_json` is NULL. (2) `fractal_reason`
+the statement is validated but not run and `result_rows` is NULL. (2) `fractal_reason`
 writes a one-paragraph analysis over the result -- only when the statement was run.
 
 **Execution is opt-in.** The agent never runs a statement it generated unless the
 caller asks it to. The default call generates and validates the SQL and hands it
 back in `generated_sql`, so you can read it and run it yourself; `analysis` and
-`result_json` are then NULL. Pass `auto_execute` as `1` for the full
+`result_rows` are then NULL. Pass `auto_execute` as `1` for the full
 NL→SQL→run→reason path.
 
 **Returns** a JSON document: `{"question":..,"generated_sql":..,"execution_status":"success","result_rows":[..],"analysis":".."}`:
@@ -662,8 +682,8 @@ warmup table with enough varied vectors to fill the window, or
 
 Use it for Sovereign-Edge node scheduling, or any "refine a task vector, then
 find the nearest capable node" workflow. Like [route_task](#route-task-fractal_agent_route_task)
-but with a `fractal_search_distance` refinement step that route_task lacks: a per-row
-convergence toward the task vector in the abstract search space before the nearest-node lookup.
+but with a refinement step that route_task lacks: a convergence search toward the task
+vector, in the abstract search space, before the nearest-node lookup.
 
 **Inputs**
 
@@ -673,12 +693,12 @@ convergence toward the task vector in the abstract search space before the neare
 | `node_table` | `string` | (none) | your node/capability table |
 | `node_emb_col` | `string` | (none) | the embedding column in that table |
 | `node_id_col` | `string` | (none) | the column to return as the node id |
-| `iterations` | `int` | `30` | `fractal_search_distance` refinement iterations |
-| `population` | `int` | `50` | `fractal_search_distance` population size |
+| `iterations` | `int` | `30` | refinement iterations |
+| `population` | `int` | `50` | refinement population size |
 | `k` | `int` | `5` | how many nearest nodes |
 
-**How it works.** (1) `fractal_search_distance(task_vec, iterations, population, 2)`:
-refines the task vector (diffusion factor 2). (2)
+**How it works.** (1) The table-free convergence search (as
+`fractal_sfs_converge(task_vec, iterations, population, 2)`) refines the task vector (diffusion factor 2). (2)
 `fractal_search_telemetry(node_table, node_emb_col, refined, 1)` for the nearest
 node. (3) Resolves the returned `doc_id` (the value of the identity column) to the named node
 id via the [id-resolution mapping](#a-note-on-id-resolution). (4) `fractal_reason` writes a one-line
@@ -788,13 +808,13 @@ tradeoffs.
 | `objective_mode` | `string` | `'sharpe'` | `'sharpe'` or `'pareto'`: selection strategy, see below |
 
 **How it works.** `objective_mode = 'sharpe'` (default): (1)
-`fractal_optimize_portfolio_multimodal(mu, cov, cardinality, n_restarts,
-overlap_threshold, quality_frac, seed)` for up to `n_restarts` structurally
+the multimodal search of `fractal_optimize_portfolio_multimodal`, given the
+agent's `cardinality`, `n_restarts`, `overlap_threshold`, `quality_frac` and
+`seed`, for up to `n_restarts` structurally
 distinct candidates, sharpe-threshold + asset-overlap selected. (2) One
 `fractal_reason` call summarizing the tradeoffs across all of them.
 `objective_mode = 'pareto'` instead runs
-`fractal_optimize_portfolio_multimodal_pareto(mu, cov, cardinality,
-n_restarts, n_restarts, seed)`: the same `n_restarts` independent searches,
+the Pareto form of that search, with the front limited to `n_restarts`: the same `n_restarts` independent searches,
 but scored by decomposed return/risk and reduced to a genuine non-dominated
 Pareto front (NSGA-II crowding-distance truncation, not sharpe-threshold +
 overlap selection); `overlap_threshold`/`quality_frac` are ignored in this
@@ -986,7 +1006,7 @@ FROM "ag_cover";
 
 **Notes.** `point_cloud` needs **~≥256 points** for the morphology estimator to
 succeed (a 20×20 grid = 400 points works; 100 or a scattered 60 fail with
-`rc=-1`). `point_cloud` is a flat `n_points × dim` interleaved array. Raises
+an error). `point_cloud` is a flat `n_points × dim` interleaved array. Raises
 `point_cloud and drift_series are required` if either is NULL. The `drift` field
 is a **signed numeric**, not a boolean: `drift_detected` is the boolean
 comparison.
@@ -1106,7 +1126,7 @@ Embeds a query and performs a diverse Scout search over a datasource's embedding
 | `col` | `string` | (none) | the embedding column |
 | `population_size` | `int` | `10` | Scout population size |
 | `iterations` | `int` | `5` | SFS generations per search |
-| `meta_filter` | `string` | (none) | one equality test applied to the rows read, a column and a quoted value (anything else is refused), for example `"region" = 'eu'` |
+| `meta_filter` | `string` | (none) | one equality test applied to the rows read, a column and a quoted value (anything else, or more than 2048 characters, is refused), for example `"region" = 'eu'` |
 
 With `druid.fractalsql.agent_use_index` set to `on` and no `meta_filter` given, the nearest rows come through the index and the datasource is not read. The distances are the index's verified ones (see [the index](api-discovery.md)), the `result` is then `{"top_k": [{"doc_id", "dist"}], "used_index": true}` and `n_corpus` is null. A `meta_filter` always scans exactly. `table_name`, `vector_col` and `pop_size` are accepted as other spellings of `table`, `col` and `population_size`.
 
@@ -1152,11 +1172,11 @@ FROM "ag_sql_agent";
 | `auto_execute` | `int` | `0` | truthy = execute the validated statement |
 
 - `generated_sql`: The final validated SQL statement.
-- `execution_status`: Status of the auto-execution (e.g., `"executed"`, `"failed"`).
+- `execution_status`: `"executed"` (it ran), `"success"` (validated, not run), `"validation_failed"` or `"execution_failed"`.
 - `retry_count`: Number of correction loops performed.
 - `result_json`: The query's result rows (if `auto_execute` was set).
 
-With `auto_execute`, only a read statement runs, and a generated statement that tries to change configuration, write to the ledger, call the reasoning endpoint (`fractal_reason`, `fractal_embed`) or run an agent is reported as `"execution_failed"`.
+With `auto_execute`, only a read statement runs, and a generated statement that would change configuration, write to the ledger or run an agent is refused before it runs. Whether it may call the model (`fractal_reason`, `fractal_embed`) is the operator's `druid.fractalsql.auto_execute` setting; see [Running generated SQL](text-to-sql-setup.md#running-generated-sql).
 
 ### `fractal_agent_plan_explore`
 
@@ -1303,7 +1323,7 @@ Embeds a query, Scout-searches a datasource, then reasons over the retrieval to 
 | `query` | `string` | (none) | the question to answer |
 | `table` | `string` | (none) | the datasource that holds the embeddings |
 | `col` | `string` | (none) | the embedding column |
-| `meta_filter` | `string` | (none) | one equality test applied to the rows read, a column and a quoted value (anything else is refused), for example `"region" = 'eu'` |
+| `meta_filter` | `string` | (none) | one equality test applied to the rows read, a column and a quoted value (anything else, or more than 2048 characters, is refused), for example `"region" = 'eu'` |
 
 A reasoning-endpoint failure after the retrieval has run returns the retrieval plus
 `reasoning_step_failed` (see [Partial results](#how-an-agent-is-called)), not a null answer.
@@ -1380,18 +1400,8 @@ for `fractal_sql_agent`, and a copy-paste skeleton.
 
 ## Validate
 
-The `build_test.sh` harness smoke-tests three representative
-installable agents (`anomaly_triage`, `recall_hybrid`, `regime_triage`) end to
-end against a mock reasoning canary, covering the three composition shapes
-(table-backed + LLM, pure retrieval with a cohort filter, array-in + LLM); a
-second phase covers the six Universal Agents the same way. Both run in the
-harness's default flow:
-
-```sh
-./build_test.sh
-```
-
-Use `./build_test.sh --list` to see the phases it runs.
+`build_test.sh` runs the agents against a live Druid cluster and a mock reasoning provider (`./build_test.sh --list` shows
+which checks cover which agents).
 
 `demo/demo-agents.sql` exercises all sixteen installable agents end to end:
 each section loads its fixtures and calls one agent, and the agentic kits above

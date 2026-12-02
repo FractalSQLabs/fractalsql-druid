@@ -1,12 +1,19 @@
 name: Post-release SBOM + Attestation + Sign
 
+# The release workflow calls this one after it publishes: a release created with the workflow token does not raise
+# the release event. The event still covers a release published by hand.
 on:
   release:
     types: [published]
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to process (e.g. v2.0.0)'
+        description: 'Release tag to process (e.g. v2.1.0)'
         required: true
 
 permissions:
@@ -14,9 +21,10 @@ permissions:
   id-token: write
   attestations: write
 
+# Its own group name: a called workflow that shared the caller's group would wait on the run it belongs to.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: post-release-${{ inputs.release_tag || github.event.release.tag_name }}
+  cancel-in-progress: false
 
 jobs:
   sbom-attest-sign:
@@ -25,12 +33,14 @@ jobs:
     steps:
       - name: Resolve release tag
         id: tag
+        env:
+          GIVEN_TAG: ${{ inputs.release_tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-              echo "tag=${{ github.event.inputs.release_tag }}" >> "$GITHUB_OUTPUT"
-          else
-              echo "tag=${{ github.event.release.tag_name }}" >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          tag="${GIVEN_TAG:-$EVENT_TAG}"
+          [[ "$tag" =~ ^v[0-9A-Za-z._-]+$ ]] || { echo "not a release tag: '$tag'" >&2; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Checkout tag
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -46,9 +56,9 @@ jobs:
           output-file: sbom.spdx.json
           upload-release-assets: true
           upload-artifact: true
-        # The `path: .` scan covers the vendored binaries in include/ (the
-        # per-platform core archives AND the fractalsql-reasoning-http
-        # plugin) and the Maven dependencies, so each lands in the SBOM.
+        # The `path: .` scan covers the vendored jars in include/common/ (the
+        # engine and the reasoning provider) and the Maven dependencies, so
+        # each lands in the SBOM.
 
       - name: Download release artifacts
         env:
@@ -62,6 +72,7 @@ jobs:
               --pattern '*.rpm' \
               --pattern '*.zip' \
               --pattern '*.tar.gz' \
+              --pattern '*.jar' \
               || echo "note: no matching assets on release yet, continuing"
           ls -la dist || true
 
@@ -69,7 +80,7 @@ jobs:
         id: have_assets
         run: |
           count=$(find dist -maxdepth 1 -type f \
-                \( -name '*.deb' -o -name '*.rpm' -o -name '*.zip' -o -name '*.tar.gz' \) \
+                \( -name '*.deb' -o -name '*.rpm' -o -name '*.zip' -o -name '*.tar.gz' -o -name '*.jar' \) \
                 2>/dev/null | wc -l)
           echo "count=${count}" >> "$GITHUB_OUTPUT"
           echo "Found ${count} release artifact(s) to attest + sign."
@@ -83,6 +94,7 @@ jobs:
             dist/*.rpm
             dist/*.zip
             dist/*.tar.gz
+            dist/*.jar
 
       - name: Install cosign
         if: steps.have_assets.outputs.count != '0'
@@ -94,12 +106,17 @@ jobs:
           COSIGN_EXPERIMENTAL: "1"
         run: |
           set -euo pipefail
+          for f in dist/*.deb dist/*.rpm dist/*.zip dist/*.tar.gz dist/*.jar; do
               [ -f "$f" ] || continue
               echo "--- signing $f ---"
+              # A jar's .sig on the release is the provider signature that hosts check before loading it,
+              # so the cosign signature of a jar takes a name of its own.
+              name="$f"
+              case "$f" in *.jar) name="$f.cosign";; esac
               cosign sign-blob \
                   --yes \
-                  --output-signature "${f}.sig" \
-                  --output-certificate "${f}.pem" \
+                  --output-signature "${name}.sig" \
+                  --output-certificate "${name}.pem" \
                   "$f"
           done
 

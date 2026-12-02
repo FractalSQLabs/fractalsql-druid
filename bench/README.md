@@ -87,4 +87,3 @@ python3 bench/precision_agreement.py
 - Read **rows scanned** in the index result: it should be far below the datasource's row count. That is how you know the index, not a full scan, answered.
 - Read the **bit-identical share** in the precision result: it should be 1.0000.
 - Like the other scripts, they read `DRUID_URL` (the SQL API, default `http://localhost:8888`) and `DRUID_FRACTALSQL_URL` (the extension, default `http://localhost:8082`); `--url` and `--service` override them. Index builds are extension operations, so `index_head_to_head.py` needs the extension's URL.
-- If the script reports that the core does not carry the IVF index, update the extension; the script exits 0 and says so.

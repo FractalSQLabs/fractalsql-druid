@@ -81,14 +81,21 @@ final class Protocol {
     /** HMAC-SHA256 over the header followed by the payload. */
     static byte[] tag(byte[] key, byte[] header, byte[] payload)
     {
+        final Mac mac = mac(key);
+        mac.update(header);
+        if (payload != null && payload.length > 0) {
+            mac.update(payload);
+        }
+        return mac.doFinal();
+    }
+
+    /** A frame's tag computed piece by piece: the header first, then the payload. */
+    static Mac mac(byte[] key)
+    {
         try {
             final Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(key, "HmacSHA256"));
-            mac.update(header);
-            if (payload != null && payload.length > 0) {
-                mac.update(payload);
-            }
-            return mac.doFinal();
+            return mac;
         } catch (java.security.GeneralSecurityException e) {
             throw new IllegalStateException(e);
         }

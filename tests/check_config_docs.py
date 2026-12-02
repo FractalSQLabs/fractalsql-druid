@@ -64,15 +64,15 @@ def keys():
         return names
     if host == "valkey":
         s = read("src", "module.c")
-        args = set(re.findall(r'"(agent-[a-z-]+)"', s))
+        args = set(re.findall(r'"(agent-[a-z-]+|auto-execute)"', s))
         d = read("service", "daemon", "fractalsqld.c")
         conf = set(re.findall(r'strcmp\(k, "([a-z_]+)"\)', d)) - {"socket_path", "hmac_key_file", "log_file", "max_connections", "idle_timeout_secs", "allowed_uids"}
         return args | conf
     if host == "druid":
         s = read("druid-extension", "src", "main", "java", "com", "fractalsqlabs", "fractalsql", "druid", "FractalSqlConfig.java")
         props = set(re.findall(r'"(agent_[a-z_]+)"', s))
-        d = read("service", "daemon", "fractalsqld.c")
-        conf = set(re.findall(r'strcmp\(k, "([a-z_0-9]+)"\)', d)) - {"socket_path", "hmac_key_file", "log_file", "max_connections", "idle_timeout_secs", "allowed_uids"}
+        d = read("service", "jvm", "src", "main", "java", "com", "fractalsqlabs", "fractalsql", "daemon", "DaemonConfig.java")
+        conf = set(re.findall(r'case "([a-z_0-9]+)" ->', d)) - {"socket_path", "hmac_key_file", "log_file", "max_connections", "idle_timeout_secs", "allowed_uids"}
         return props | conf
     raise SystemExit("check_config_docs: unknown host '%s'" % host)
 

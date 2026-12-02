@@ -45,7 +45,7 @@ public class FractalSqlEnterprise {
     private final FractalSqlConfig config;
     private final FractalSqlDaemon daemon;
 
-    /** Set once the destructive operations have been latched. */
+    /** Set once the destructive operations have been latched: from the start on a read-only node. */
     private volatile boolean destructiveLocked;
 
     @Inject
@@ -53,6 +53,9 @@ public class FractalSqlEnterprise {
     {
         this.config = config;
         this.daemon = daemon;
+        // The setting refuses changes here only. It does not latch the daemon, which would refuse loading the ledger
+        // too and would hold for every process that shares the daemon.
+        this.destructiveLocked = config.operatorBool("ledger.read_only");
     }
 
     private FsqClient.Result call(String function, Object... args)
@@ -65,14 +68,6 @@ public class FractalSqlEnterprise {
             }
             throw new IllegalStateException("fractalsql: " + function + " failed: "
                     + (e.getMessage().isEmpty() ? "status " + e.status() : e.getMessage()));
-        }
-    }
-
-    /** Applies the read-only posture, once the daemon is reachable. */
-    private void applyPosture()
-    {
-        if (!destructiveLocked && config.operatorBool("ledger.read_only")) {
-            lockDestructive();
         }
     }
 
@@ -105,22 +100,21 @@ public class FractalSqlEnterprise {
      * Latch the destructive operations, one way.
      *
      * <p>Once latched, the ledger's mutating operations refuse for the life of
-     * the node. A node that has latched does not unlatch.
+     * the node. A node that has latched does not unlatch. The daemon is latched
+     * as well, also on a node the read-only setting had already latched.
      *
-     * @return true when this call latched it, false when it was already latched
+     * @return true when this call latched the node, false when it was already latched
      */
-    public boolean lockDestructive()
+    public synchronized boolean lockDestructive()
     {
-        if (destructiveLocked) {
-            return false;
-        }
+        final boolean first = !destructiveLocked;
         destructiveLocked = true;
         try {
             daemon.client().call("fractal_lock_destructive", SESSION);
         } catch (FsqClient.FsqException e) {
             // The latch also holds here, so a daemon that is down or dormant does not matter.
         }
-        return true;
+        return first;
     }
 
     /** True once the destructive operations have been latched. */
@@ -131,7 +125,6 @@ public class FractalSqlEnterprise {
 
     private void refuseIfDestructiveLocked()
     {
-        applyPosture();
         if (destructiveLocked) {
             throw new IllegalStateException(
                     "fractalsql: the ledger's destructive operations are locked on this node");
@@ -148,7 +141,6 @@ public class FractalSqlEnterprise {
      */
     private void requireDestructiveAllowed(String operation)
     {
-        applyPosture();
         if (destructiveLocked) {
             log.warn("fractalsql: %s refused: the ledger's destructive operations are latched on this node", operation);
             throw new IllegalStateException(
@@ -285,6 +277,10 @@ public class FractalSqlEnterprise {
     public void auditLog(String entryType, String payload)
     {
         refuseIfDestructiveLocked();
+        // Without the enterprise library the daemon writes nothing, which must not read as a record kept.
+        if (!loaded()) {
+            throw new IllegalStateException(NOT_LOADED + " (fractal_audit_log). " + NOT_LOADED_HINT);
+        }
         call("fractal_audit_log", entryType, payload, SESSION, null);
     }
 

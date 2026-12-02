@@ -15,14 +15,13 @@ import java.util.Map;
  *
  * <p>This is the single source of truth for the function surface. It fixes,
  * for every function: its SQL name, the shape of its arguments, where each
- * argument lands in the native call, and what it returns. The Calcite
- * binding, the native expression macro and the JNI dispatcher are all
+ * argument lands in the engine call, and what it returns. The Calcite
+ * binding, the native expression macro and the dispatcher are all
  * generated from (or checked against) this table, so they cannot drift.
  *
- * <p>The function ids are the {@code FN_*} constants shared with
- * {@code fractalsql_jni.c}: the dispatcher switches on them, so a mismatch
- * reads the wrong core function. {@link #idsMatchTheNativeTable()} checks
- * that at startup and in the unit tests.
+ * <p>The function ids are the {@code FN_*} constants {@link Core}
+ * dispatches on, so a mismatch calls the wrong engine function.
+ * {@link #idsMatchTheDispatcher()} checks that in the unit tests.
  */
 public final class FractalFn {
 
@@ -46,7 +45,7 @@ public final class FractalFn {
         STRING
     }
 
-    // Slots in the native call. The dispatcher takes three arrays and three
+    // Slots in the engine call. The dispatcher takes three arrays and three
     // scalars, which is the widest shape any function needs.
     public static final int SLOT_A = 0;
     public static final int SLOT_B = 1;
@@ -55,7 +54,7 @@ public final class FractalFn {
     public static final int SLOT_P2 = 4;
     public static final int SLOT_P3 = 5;
 
-    /** How many doubles the native call may write back. */
+    /** How many doubles the engine call may write back. */
     public static final int OUT_SIZE = 256;
 
     /**
@@ -117,7 +116,7 @@ public final class FractalFn {
             return argTypes.clone();
         }
 
-        /** Where each argument goes in the native call. */
+        /** Where each argument goes in the engine call. */
         public int[] argSlots()
         {
             return argSlots.clone();
@@ -143,17 +142,15 @@ public final class FractalFn {
         }
 
         /**
-         * Whether the function is evaluated in Java rather than through
-         * the JNI dispatcher.
+         * Whether the function is evaluated by the extension itself rather
+         * than through the dispatcher.
          *
-         * <p>A handful of functions are pure Java -- they build or
-         * format a vector and never call the core. A few more are
-         * handled in Java because they need their own native entry
-         * point rather than the generic one: the ledger and audit
-         * functions and the multimodal portfolio family, whose
-         * candidates list does not fit the dispatcher's scalar
-         * result. Every other function has a case in the JNI
-         * dispatcher, and the unit tests check that.
+         * <p>A handful of functions build or format a vector and never call
+         * the engine. A few more have their own path rather than the generic
+         * one: the ledger and audit functions and the multimodal portfolio
+         * family, whose candidates list does not fit the dispatcher's scalar
+         * result. Every other function has a case in the dispatcher, and the
+         * unit tests check that.
          */
         public boolean isJavaOnly()
         {
@@ -743,7 +740,7 @@ public final class FractalFn {
         return BY_NAME.get(sqlName.toUpperCase(java.util.Locale.ROOT));
     }
 
-    /** Look a function up by native id. */
+    /** Look a function up by id. */
     public static Spec byId(int id)
     {
         final Spec spec = BY_ID.get(id);
@@ -754,13 +751,13 @@ public final class FractalFn {
     }
 
     /**
-     * The native ids the JNI dispatcher knows about.
+     * The ids the dispatcher in {@link Core} knows about.
      *
-     * <p>Kept in step with {@code fractalsql_jni.c} by hand and checked by
-     * the unit tests -- a mismatch here means a call reaches the wrong core
-     * function, which is silent, so it is worth asserting.
+     * <p>Kept in step with it by hand and checked by the unit tests -- a
+     * mismatch here means a call reaches the wrong engine function, which is
+     * silent, so it is worth asserting.
      */
-    public static int[] nativeIds()
+    public static int[] dispatchedIds()
     {
         return new int[]{
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
@@ -769,10 +766,10 @@ public final class FractalFn {
         };
     }
 
-    /** Whether the registry and the native table agree on the id set. */
-    public static boolean idsMatchTheNativeTable()
+    /** Whether the registry and the dispatcher agree on the id set. */
+    public static boolean idsMatchTheDispatcher()
     {
-        final int[] ids = nativeIds();
+        final int[] ids = dispatchedIds();
         final java.util.Set<Integer> wanted = new java.util.HashSet<>();
         for (int id : ids) {
             wanted.add(id);

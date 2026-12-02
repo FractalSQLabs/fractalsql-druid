@@ -4,6 +4,7 @@
  */
 package com.fractalsqlabs.fractalsql.druid;
 
+import com.fractalsqlabs.fractalsql.core.CoreContext;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.apache.druid.math.expr.Expr;
 import org.apache.druid.math.expr.ExprEval;
@@ -21,7 +22,7 @@ import java.util.Set;
  * The native expression behind one {@code fractal_*} function.
  *
  * <p>This is where a function is actually evaluated: the arguments come
- * out of the binding, the core is called through {@link Native}, and the
+ * out of the binding, the core is called through {@link Core}, and the
  * result is shaped for Druid.
  *
  * <p>A vector argument may be a Druid ARRAY column or its text form (CSV or
@@ -54,6 +55,12 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
 
     /** The index tier, for the IVF index and the indexed search. */
     private final FractalSqlIndex index;
+
+    /** Set once this call's signature has been accepted, so a long scan does not check it for every row. */
+    private volatile boolean admitted;
+
+    /** A model call whose arguments are all constants is made once and its answer kept; null until it has been made. */
+    private ExprEval constantAnswer;
 
     FractalExpr(
             ExprMacroTable.ExprMacro macro,
@@ -104,6 +111,22 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
     @Override
     public ExprEval eval(Expr.ObjectBinding bindings)
     {
+        refuseIfClosed();
+        if ((spec.id() == 38 || spec.id() == 39)
+                && getArgs().stream().allMatch(a -> a.analyzeInputs().getRequiredBindings().isEmpty())) {
+            // fractal_embed('refund policy') beside a column is one question, not one per row.
+            synchronized (this) {
+                if (constantAnswer == null) {
+                    constantAnswer = evaluate(bindings);
+                }
+                return constantAnswer;
+            }
+        }
+        return evaluate(bindings);
+    }
+
+    private ExprEval evaluate(Expr.ObjectBinding bindings)
+    {
         final int arity = spec.arity();
         final Object[] raw = new Object[arity];
         for (int i = 0; i < arity; i++) {
@@ -123,7 +146,7 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
             return ExprEval.ofString(extensionVersion());
         }
         if (spec.id() == 43) { // fractal_edition
-            return ExprEval.ofString(Native.edition());
+            return ExprEval.ofString(Core.edition());
         }
         if (spec.id() == 40 || spec.id() == 41) { // fractal_json_value / _text
             final JsonNode value = FractalJson.read(asText(raw[0]), asText(raw[1]));
@@ -200,7 +223,7 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
             return ExprEval.ofString(explainResult());
         }
         if (spec.id() == 55) { // fractal_detect_collapse
-            final double dq = core().locked(h -> Native.diversifyCurrentDq(h));
+            final double dq = core().locked(c -> Core.diversifyCurrentDq(c));
             if (Double.isNaN(dq)) {
                 // A null DOUBLE, and not a null unboxed on the way
                 // to it: the ternary's type is Double, so
@@ -229,6 +252,44 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
             return portfolioMultimodal(spec, raw);
         }
         return evaluate(spec, raw);
+    }
+
+    /**
+     * Refuses a guarded function when this query may not call it. An expression does not know who sent the query, so on
+     * a cluster with authorization it runs one only with the planner's signature, which says the user held the
+     * permission (some functions are never signed), or for the extension's endpoints, which check it themselves.
+     */
+    private void refuseIfClosed()
+    {
+        final FractalSqlAccess.Need need = FractalSqlAccess.needOf(spec.sqlName());
+        if (need == null || config == null || config.openInQueries(need) || FractalSqlAccess.granted(need)) {
+            return;
+        }
+        final byte[] key = config.signingKey();
+        String why = "";
+        if (!FractalSqlAccess.signable(spec.sqlName())) {
+            why = key == null ? "" : " No signature covers this function.";
+        } else if (getArgs().size() > spec.arity()) {
+            if (admitted) {
+                return;
+            }
+            final String wrong = key == null ? "cannot be checked: this node has no signing key"
+                    : FractalSqlStamp.refusal(key, String.valueOf(getArgs().get(spec.arity()).getLiteralValue()),
+                            spec.nativeName(), getArgs().subList(0, spec.arity()), System.currentTimeMillis() / 1000);
+            if (wrong == null) {
+                admitted = true;
+                return;
+            }
+            why = " The signature on this call " + wrong + ".";
+        } else if (key != null) {
+            why = " The planner signs it for a user who holds the permission"
+                    + (need == FractalSqlAccess.Need.MANAGE ? ", when all its arguments are constants" : "")
+                    + "; in a statement run as a task only with druid.fractalsql.sql.sign_tasks=true.";
+        }
+        throw new IllegalStateException("fractalsql: " + spec.sqlName() + "() " + FractalSqlAccess.CLOSED
+                + ". Call it with POST /fractalsql/call, which checks your permission, or set druid.fractalsql."
+                + (need == FractalSqlAccess.Need.MANAGE ? "sql.manage_functions" : "sql.provider_functions") + "=true."
+                + why);
     }
 
     /**
@@ -284,7 +345,7 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
      *
      * <p>These are enterprise features. The ledger's blob format and
      * its truth/shadow semantics belong to the separately licensed
-     * enterprise core, which the native tier loads at run time after
+     * enterprise core, which the daemon loads at run time after
      * checking its detached Ed25519 signature. Without it the tier is
      * dormant and the gated calls say so -- the same shape the
      * every edition has.
@@ -351,10 +412,10 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
     /** Turn the divergence monitor on. */
     private void diversifyEnable()
     {
-        final int rc = core().locked(h -> Native.diversifyEnable(h));
+        final int rc = core().locked(c -> Core.diversifyEnable(c));
         if (rc != 0) {
             throw new IllegalStateException(
-                    "fractalsql: could not enable the diversify monitor: " + core().locked(h -> Native.lastError(h)));
+                    "fractalsql: could not enable the diversify monitor: " + core().locked(c -> Core.lastError(c)));
         }
         if (sessions != null) {
             sessions.setDiversifyEnabled(true);
@@ -364,10 +425,10 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
     /** Turn it off. */
     private void diversifyDisable()
     {
-        final int rc = core().locked(h -> Native.diversifyDisable(h));
+        final int rc = core().locked(c -> Core.diversifyDisable(c));
         if (rc != 0) {
             throw new IllegalStateException(
-                    "fractalsql: could not disable the diversify monitor: " + core().locked(h -> Native.lastError(h)));
+                    "fractalsql: could not disable the diversify monitor: " + core().locked(c -> Core.lastError(c)));
         }
         if (sessions != null) {
             sessions.setDiversifyEnabled(false);
@@ -423,12 +484,12 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
         final double weightF = weight;
         final int shadowsF = shadows;
         final int tailF = tail;
-        final int rc = core().locked(h -> Native.diversifySetParams(
-                h, windowF, stallF, sigmaF, weightF, shadowsF, tailF));
+        final int rc = core().locked(c -> Core.diversifySetParams(
+                c, windowF, stallF, sigmaF, weightF, shadowsF, tailF));
         if (rc != 0) {
             throw new IllegalStateException(
                     "fractalsql: could not set the diversify parameters: "
-                            + core().locked(h -> Native.lastError(h)));
+                            + core().locked(c -> Core.lastError(c)));
         }
     }
 
@@ -438,8 +499,8 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
      */
     private String explainResult()
     {
-        final double dq = core().locked(h -> Native.diversifyCurrentDq(h));
-        final double p99 = core().locked(h -> Native.diversifyOverheadP99(h));
+        final double dq = core().locked(c -> Core.diversifyCurrentDq(c));
+        final double p99 = core().locked(c -> Core.diversifyOverheadP99(c));
         return "{\"dq\":" + (Double.isNaN(dq) ? "null" : String.format("%.6f", dq))
                 + ",\"diversify_enabled\":" + (diversifyEnabled() ? "true" : "false")
                 + ",\"overhead_p99_us\":" + (Double.isNaN(p99) ? "null" : String.format("%.6f", p99))
@@ -518,7 +579,7 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
         // same core function, so the answer is the core's rather than a
         // Java reimplementation of it.
         // The fingerprints and the width come from different arguments: each fingerprint must be exactly the
-        // width's byte count, or the core would read past (or short of) it. The shim checks too.
+        // width's byte count.
         final int nBytes = ((bits > 0 ? bits : 64) + 7) / 8;
         for (byte[] fp : fingerprints) {
             if (fp.length != nBytes) {
@@ -528,7 +589,7 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
             }
         }
         final byte[][] array = fingerprints.toArray(new byte[0][]);
-        final String verdict = Native.cycleDetect(array, bits, threshold);
+        final String verdict = Core.cycleDetect(array, bits, threshold);
         if (verdict == null) {
             throw new IllegalStateException(
                     "fractalsql: the cycle detector could not be initialised");
@@ -710,22 +771,18 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
     private String runSearch(
             double[] corpus, int nRows, int dim, double[] query, int k, byte[] params)
     {
-        NativeLoader.load();
-        final long ctx = Native.newSovereign();
-        if (ctx == 0) {
-            throw new IllegalStateException("fractalsql: could not create a core context");
-        }
+        final CoreContext ctx = Core.newSovereign();
         try {
-            final byte[] result = Native.searchPtr(ctx, corpus, nRows, dim, query, dim, k, params);
+            final byte[] result = Core.searchPtr(ctx, corpus, nRows, dim, query, dim, k, params);
             if (result == null) {
-                final String err = Native.lastError(ctx);
+                final String err = Core.lastError(ctx);
                 throw new IllegalStateException(
                         "fractalsql: the search failed: "
                                 + (err == null || err.isEmpty() ? "(no detail)" : err));
             }
             return new String(result, java.nio.charset.StandardCharsets.UTF_8);
         } finally {
-            Native.free(ctx);
+            Core.free(ctx);
         }
     }
 
@@ -880,7 +937,7 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
     private static String extensionVersion()
     {
         final String v = FractalExpr.class.getPackage().getImplementationVersion();
-        return v != null ? v : Native.version();
+        return v != null ? v : Core.version();
     }
 
     /** An argument's text, or null. */
@@ -982,7 +1039,7 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
         // text form -- the core's convention, and
         // the one that survives Druid's expression layer intact.
         if (spec.isVectorResult()) {
-            final double[] v = Native.callVec(
+            final double[] v = Core.callVec(
                     id,
                     a, a == null ? 0 : a.length,
                     b, b == null ? 0 : b.length,
@@ -991,8 +1048,9 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
             return ExprEval.ofString(v == null ? null : toJsonArray(v));
         }
 
-        final double[] out = new double[FractalFn.OUT_SIZE];
-        final double result = Native.callFn(
+        // A function whose answer is one number needs no space for more, and those run once per row.
+        final double[] out = answersWithOneNumber(id) ? null : new double[FractalFn.OUT_SIZE];
+        final double result = Core.callFn(
                 id,
                 a, a == null ? 0 : a.length,
                 b, b == null ? 0 : b.length,
@@ -1018,8 +1076,9 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
             case 27: // vector_hamming_distance
             case 34: // vector_dims
                 // Counts, not measurements: the registry types
-                // both as INT.
-                return ExprEval.ofLong((long) result);
+                // both as INT. A refused call has no count, and a
+                // NaN cast to long would read as zero.
+                return ExprEval.ofLong(Double.isNaN(result) ? null : (long) result);
             case 2: // dimension_drift
                 return ExprEval.ofString(new FractalJson()
                         .num("drift", result)
@@ -1147,6 +1206,12 @@ public class FractalExpr extends ExprMacroTable.BaseMacroFunctionExpr {
             default:
                 return ExprEval.of(result);
         }
+    }
+
+    /** The functions the dispatcher answers with its return value alone. */
+    private static boolean answersWithOneNumber(int id)
+    {
+        return id == 1 || id == 3 || id == 15 || id >= 20 && id <= 27 || id == 34;
     }
 
     /** Shape a double array as the core's JSON text form. */

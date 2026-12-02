@@ -30,7 +30,8 @@ the full timeline, scope (in/out), and what we commit to in return.
 
 | Version | Supported |
 | ------- | :-------: |
-| 1.x     | ✅        |
+| 2.x     | ✅        |
+| 1.x     | ❌        |
 | < 1.0   | ❌        |
 
 ## Artifact integrity

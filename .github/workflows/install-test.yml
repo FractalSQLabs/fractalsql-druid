@@ -32,10 +32,16 @@ jobs:
     name: build the packages
     runs-on: ubuntu-24.04
     container: rockylinux:9
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - name: Cache the Maven repository
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ~/.m2/repository
+          key: m2-${{ runner.os }}-${{ runner.arch }}-${{ env.FSQL_DRUID_VERSION || '38.0.0' }}-${{ hashFiles('druid-extension/pom.xml') }}
+          restore-keys: m2-${{ runner.os }}-${{ runner.arch }}-
       - name: Install build dependencies
         run: |
           chmod +x scripts/ci/install-build-deps-el9.sh
@@ -53,9 +59,9 @@ jobs:
           if-no-files-found: error
 
   debian-install:
-    name: install the .deb on ${{ matrix.image }}
+    name: install the .deb on ${{ matrix.image }} (${{ matrix.runner }})
     needs: build-package
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -63,10 +69,12 @@ jobs:
         # The JRE the package depends on, named per image: the package needs
         # Java 17 or newer, and bookworm has no openjdk-21 package.
         include:
-          - { image: 'ubuntu:22.04', jre: openjdk-21-jre-headless }
-          - { image: 'ubuntu:24.04', jre: openjdk-21-jre-headless }
-          - { image: 'debian:12',  jre: openjdk-17-jre-headless }
-          - { image: 'debian:13',  jre: openjdk-21-jre-headless }
+          - { image: 'ubuntu:22.04', jre: openjdk-21-jre-headless, runner: ubuntu-24.04 }
+          - { image: 'ubuntu:24.04', jre: openjdk-21-jre-headless, runner: ubuntu-24.04 }
+          - { image: 'debian:12',  jre: openjdk-17-jre-headless, runner: ubuntu-24.04 }
+          - { image: 'debian:13',  jre: openjdk-21-jre-headless, runner: ubuntu-24.04 }
+          # the same package on arm64: it is one architecture-independent package
+          - { image: 'ubuntu:24.04', jre: openjdk-21-jre-headless, runner: ubuntu-24.04-arm }
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -79,8 +87,8 @@ jobs:
         run: |
           docker run --rm -v "${{ github.workspace }}/dist/packages:/pkg:ro" -v "${{ github.workspace }}/scripts/ci:/ci:ro" ${{ matrix.image }} bash -euxc '
             apt-get update -qq
-            apt-get install -y -qq ${{ matrix.jre }} libcurl4 libssl3 python3 >/dev/null
-            apt-get install -y -qq /pkg/fractalsql-druid-amd64.deb
+            apt-get install -y -qq ${{ matrix.jre }} python3 >/dev/null
+            apt-get install -y -qq /pkg/fractalsql-druid.deb
             /ci/check-installed.sh
             # removing the package stops nothing it did not start, and leaves the signing key
             apt-get remove -y -qq fractalsql-druid
@@ -88,14 +96,18 @@ jobs:
           '
 
   rpm-install:
-    name: install the .rpm on ${{ matrix.image }}
+    name: install the .rpm on ${{ matrix.image }} (${{ matrix.runner }})
     needs: build-package
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        image: ['rockylinux:9', 'almalinux:9']
+        include:
+          - { image: 'rockylinux:9', runner: ubuntu-24.04 }
+          - { image: 'almalinux:9', runner: ubuntu-24.04 }
+          # the same package on arm64: it is one architecture-independent package
+          - { image: 'rockylinux:9', runner: ubuntu-24.04-arm }
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -108,7 +120,7 @@ jobs:
         run: |
           docker run --rm -v "${{ github.workspace }}/dist/packages:/pkg:ro" -v "${{ github.workspace }}/scripts/ci:/ci:ro" ${{ matrix.image }} bash -euxc '
             dnf install -y -q java-21-openjdk-headless
-            dnf install -y -q /pkg/fractalsql-druid-amd64.rpm
+            dnf install -y -q /pkg/fractalsql-druid.rpm
             /ci/check-installed.sh
             dnf remove -y -q fractalsql-druid
             test -f /etc/fractalsql/hmac.key
@@ -126,9 +138,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { mode: deb,     image: 'ubuntu:24.04', file: 'fractalsql-druid-amd64.deb' }
-          - { mode: rpm,     image: 'rockylinux:9', file: 'fractalsql-druid-amd64.rpm' }
-          - { mode: tarball, image: 'ubuntu:24.04', file: 'fractalsql-druid-linux-amd64.tar.gz' }
+          - { mode: deb,     image: 'ubuntu:24.04', file: 'fractalsql-druid.deb' }
+          - { mode: rpm,     image: 'rockylinux:9', file: 'fractalsql-druid.rpm' }
+          - { mode: tarball, image: 'ubuntu:24.04', file: 'fractalsql-druid-linux.tar.gz' }
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -141,7 +153,7 @@ jobs:
         run: |
           docker run --rm -v "${{ github.workspace }}/dist/packages:/pkg:ro" -v "${{ github.workspace }}/scripts:/scripts:ro" ${{ matrix.image }} bash -euxc '
             if command -v apt-get >/dev/null; then
-              apt-get update -qq; apt-get install -y -qq openjdk-21-jre-headless libcurl4 libssl3 python3 >/dev/null
+              apt-get update -qq; apt-get install -y -qq openjdk-21-jre-headless python3 >/dev/null
             else
               dnf install -y -q java-21-openjdk-headless
             fi
@@ -181,7 +193,6 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - name: Install build dependencies
         run: |
-          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
           mvn -v >/dev/null 2>&1 || brew install maven
           JH="${{ matrix.java_home }}"; J="${!JH:-}"
           [ -n "$J" ] || J="$(/usr/libexec/java_home -v 21)"
@@ -194,7 +205,7 @@ jobs:
         run: |
           set -euxo pipefail
           mkdir -p /tmp/druid/extensions
-          sudo scripts/easy_install.sh --yes --from-file dist/packages/fractalsql-druid-macos-${{ matrix.arch }}.zip --druid-home /tmp/druid
+          sudo scripts/easy_install.sh --yes --from-file dist/packages/fractalsql-druid-macos.zip --druid-home /tmp/druid
           test -f /tmp/druid/extensions/fractalsql-druid/fractalsql-druid.jar
           test -x /usr/local/bin/fractalsqld && test -x /usr/local/bin/fsqlctl
           test -f /usr/local/bin/.mcp-schema-lock

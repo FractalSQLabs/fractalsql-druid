@@ -136,6 +136,10 @@ while time.time() < end and q(router, 'SELECT COUNT(*) FROM "%s_embeddings"' % V
 st, r = vpost(broker_b, {"action": "process_queue", "batch_size": 10})
 mine_b = [x for x in (r or {}).get("rows", []) if x.get("vectorizer_id") == rb.get("id")]
 check("broker B embeds only the row broker A left, through its own daemon", st == 200 and len(mine_b) == 1, (st, r))
+# B's write lands asynchronously too: wait for the third row, then look again in case anything more follows it.
+end = time.time() + 180
+while time.time() < end and q(router, 'SELECT COUNT(*) FROM "%s_embeddings"' % VEC) != 3:
+    time.sleep(3)
 time.sleep(2)
 n = q(router, 'SELECT COUNT(*) FROM "%s_embeddings"' % VEC)
 check("the companion datasource holds each row once", n == 3, n)
@@ -154,7 +158,7 @@ check("broker B: a daemon-backed call returns NULL quickly, not a hang or a cras
 r = q(broker_b, "SELECT FRACTAL_REASON('hello', '{}')", timeout=90)
 check("broker B: FRACTAL_REASON returns NULL too", r is None, r)
 check("broker B: functions that need no daemon still work", q(broker_b, "SELECT FRACTAL_VECTOR_NORM('[3,4]')") == 5.0)
-check("broker B: the extension still reports its version", q(broker_b, "SELECT FRACTAL_VERSION()") == "2.0.0")
+check("broker B: the extension still reports its version", q(broker_b, "SELECT FRACTAL_VERSION()") == "2.1.0")
 check("broker A: unaffected, still embeds through its own daemon", embeds(broker_a))
 
 # 5. start it again: broker B recovers without a restart

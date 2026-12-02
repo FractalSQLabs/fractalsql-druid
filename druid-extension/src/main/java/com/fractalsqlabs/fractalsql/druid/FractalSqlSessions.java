@@ -6,8 +6,12 @@ package com.fractalsqlabs.fractalsql.druid;
 
 import com.google.inject.Singleton;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -43,8 +47,17 @@ public class FractalSqlSessions {
     /** The overlay for each session: key -> value. */
     private final ConcurrentHashMap<String, Map<String, String>> sessions = new ConcurrentHashMap<>();
 
-    /** The feedback reported so far, waiting for the ledger to take it. */
-    private final List<Map<String, Object>> feedback = new ArrayList<>();
+    /** How many reports are kept; each new one past this drops the oldest. */
+    static final int MAX_FEEDBACK = 10_000;
+
+    /** The latest reports, waiting for the ledger to take them. */
+    private final Deque<Map<String, Object>> feedback = new ArrayDeque<>();
+
+    /** How many results can be set aside; each new one past this lets the oldest back in. */
+    static final int MAX_ISOLATED = 10_000;
+
+    /** The results set aside, oldest first. */
+    private final LinkedHashSet<String> isolated = new LinkedHashSet<>();
 
     /** The order the sessions were first seen, for the eviction. */
     private final LinkedHashMap<String, Boolean> order = new LinkedHashMap<>();
@@ -92,6 +105,13 @@ public class FractalSqlSessions {
     /** Forget a session's overlay, and report how many values it held. */
     public int reset(String sessionId)
     {
+        if ("isolated".equals(sessionId)) {
+            synchronized (isolated) {
+                final int count = isolated.size();
+                isolated.clear();
+                return count;
+            }
+        }
         final Map<String, String> overlay = sessions.remove(sessionId);
         synchronized (order) {
             order.remove(sessionId);
@@ -137,7 +157,8 @@ public class FractalSqlSessions {
     /**
      * Record the caller's verdict on a result.
      *
-     * <p>The ledger keeps the reports; the session keeps the count.
+     * <p>The ledger keeps the reports; the session keeps the count. Both hold the latest {@value #MAX_FEEDBACK}
+     * reports.
      */
     public synchronized void reportFeedback(long docId, String kind, double dwellMs)
     {
@@ -155,7 +176,27 @@ public class FractalSqlSessions {
         one.put("kind", kind);
         one.put("dwell_ms", dwellMs);
         synchronized (feedback) {
-            feedback.add(one);
+            feedback.addLast(one);
+            if (feedback.size() > MAX_FEEDBACK) {
+                uncount((Long) feedback.removeFirst().get("id"));
+            }
+        }
+    }
+
+    /* A document's entries go with the last report that is kept for it. */
+    private void uncount(long docId)
+    {
+        final Map<String, String> overlay = overlay("feedback");
+        synchronized (overlay) {
+            final String key = "feedback." + docId;
+            final String count = overlay.get(key);
+            if (count != null && Integer.parseInt(count) > 1) {
+                overlay.put(key, Integer.toString(Integer.parseInt(count) - 1));
+            } else {
+                overlay.remove(key);
+                overlay.remove("feedback.kind." + docId);
+                overlay.remove("feedback.dwell." + docId);
+            }
         }
     }
 
@@ -177,37 +218,35 @@ public class FractalSqlSessions {
     }
 
     /** Forget the reported feedback. */
-    public void clearFeedback()
+    public synchronized void clearFeedback()
     {
         synchronized (feedback) {
             feedback.clear();
         }
+        reset("feedback");
     }
 
-    /** Set a result aside. */
+    /** Set a result aside. The latest {@value #MAX_ISOLATED} are remembered. */
     public void isolate(long docId)
     {
-        final Map<String, String> overlay = overlay("isolated");
-        synchronized (overlay) {
-            overlay.put("isolated." + docId, "true");
+        final String id = Long.toString(docId);
+        synchronized (isolated) {
+            isolated.remove(id);
+            isolated.add(id);
+            if (isolated.size() > MAX_ISOLATED) {
+                final Iterator<String> oldest = isolated.iterator();
+                oldest.next();
+                oldest.remove();
+            }
         }
     }
 
     /** The results the caller has set aside. */
     public java.util.Set<String> isolated()
     {
-        final java.util.Set<String> out = new java.util.LinkedHashSet<>();
-        final Map<String, String> overlay = sessions.get("isolated");
-        if (overlay != null) {
-            synchronized (overlay) {
-                for (Map.Entry<String, String> entry : overlay.entrySet()) {
-                    if (entry.getKey().startsWith("isolated.")) {
-                        out.add(entry.getKey().substring("isolated.".length()));
-                    }
-                }
-            }
+        synchronized (isolated) {
+            return new LinkedHashSet<>(isolated);
         }
-        return out;
     }
 
     /** The session's overlay, created if it is new. */

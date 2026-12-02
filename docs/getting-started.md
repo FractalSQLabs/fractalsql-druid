@@ -37,11 +37,9 @@ search and first agent.
 
 The Druid image copies in a prebuilt extension JAR, so get one first. Either
 take `fractalsql-druid-extension.jar` from the latest
-[release](https://github.com/FractalSQLabs/fractalsql-druid/releases) (it carries the native payload for every
-platform), or build it on Linux from the repo root (the native shim first, then the JAR):
+[release](https://github.com/FractalSQLabs/fractalsql-druid/releases), or build it from the repo root:
 
 ```bash
-sh druid-extension/src/main/native/build-native-linux.sh linux-x86_64   # or linux-aarch64
 mvn -f druid-extension/pom.xml package -DskipTests
 ```
 
@@ -77,7 +75,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
 ```
 
 ```
-[{"EXPR$0":"Community","EXPR$1":"2.0.0"}]
+[{"EXPR$0":"Community","EXPR$1":"2.1.0"}]
 ```
 
 > **No Python on your host?** The demo runner is a standard-library Python 3.8+
@@ -94,12 +92,12 @@ two flavours that solve different problems:
 - **Sniper** (`fractal_sfs_converge`): converge to the single best point in a
   continuous space.
 - **Scout** (`fractal_search_explore`): discover the *diverse* structure of
-
-A third entry point, the indexed `fractal_search(datasource, column, query, k)`,
-returns the nearest rows of a datasource through a native IVF index
-(`fractal_index_create`). See [Discovery](api-discovery.md).
   your own data, finding distinct "islands" instead of collapsing to one
   nearest neighbour.
+
+A third entry point, the indexed `fractal_search(datasource, column, query, k, options)`,
+returns the nearest rows of a datasource through an IVF index
+(`fractal_index_create`). See [Discovery](api-discovery.md).
 
 Scout is what makes FractalSQL different from a plain vector DB, and it runs
 with **no model connected**. Druid has no DDL, so the demo runner loads a small
@@ -163,7 +161,6 @@ export FSQLD_REASONING_ALLOW_PLAINTEXT=true     # only for a plain-HTTP endpoint
 export FSQLD_EMBED_URL=http://<provider>:11434/v1/embeddings
 export FSQLD_EMBED_MODEL=nomic-embed-text:latest
 export FSQLD_THINK=low                           # cap a thinking model's effort so it answers
-docker compose -f docker/docker-compose.yml down -v
 docker compose -f docker/docker-compose.yml up -d
 ```
 
@@ -247,33 +244,33 @@ family systems, the zip on macOS and the tarball elsewhere. It sends no telemetr
 For a compliance environment or an air-gapped box, take the packages from
 [GitHub Releases](https://github.com/FractalSQLabs/fractalsql-druid/releases). The Linux packages are built on glibc
 2.34, so they install on RHEL 9 (and Rocky or Alma 9), Ubuntu 22.04, Debian 12 and anything newer. The daemon needs
-Java 17 or newer. File names carry no version, so `releases/latest/download/<name>` is always the newest.
+Java 17 or newer. Each package is the same on x86-64 and ARM64: there is one file per platform, with no architecture in its name. File names carry no version, so `releases/latest/download/<name>` is always the newest.
 
 | Platform | Package |
 | --- | --- |
-| Debian, Ubuntu | `fractalsql-druid-amd64.deb`, `fractalsql-druid-arm64.deb` |
-| RHEL, Rocky, Alma | `fractalsql-druid-amd64.rpm`, `fractalsql-druid-arm64.rpm` |
-| Any Linux | `fractalsql-druid-linux-amd64.tar.gz`, `fractalsql-druid-linux-arm64.tar.gz` |
-| macOS | `fractalsql-druid-macos-amd64.zip`, `fractalsql-druid-macos-arm64.zip` |
+| Debian, Ubuntu | `fractalsql-druid.deb` |
+| RHEL, Rocky, Alma | `fractalsql-druid.rpm` |
+| Any Linux | `fractalsql-druid-linux.tar.gz` |
+| macOS | `fractalsql-druid-macos.zip` |
 | Just the extension | `fractalsql-druid-extension.jar` |
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./fractalsql-druid-amd64.deb
+sudo apt install ./fractalsql-druid.deb
 
 # RHEL / Rocky / Alma
-sudo dnf install ./fractalsql-druid-amd64.rpm
+sudo dnf install ./fractalsql-druid.rpm
 ```
 
 On macOS, and for a tarball anywhere, unpack the bundle and run its installer:
 
 ```bash
-tar -xzf fractalsql-druid-linux-<arch>.tar.gz          # macOS: unzip fractalsql-druid-macos-<arch>.zip
+tar -xzf fractalsql-druid-linux.tar.gz          # macOS: unzip fractalsql-druid-macos.zip
 cd fractalsql-druid-<version>
 ./install.sh --druid-home /opt/druid          # add --dry-run to see what it would do
 ```
 
-Each package holds the extension JAR (with the native payload for every platform), the daemon `fractalsqld`, its CLI
+Each package holds the extension JAR, the daemon `fractalsqld`, its CLI
 `fsqlctl`, the MCP server `fractalsql-druid-mcp`, and the two ledger tools (see
 [Enterprise Tier](enterprise.md#auditing-a-cluster-a-ledger-per-host)). The installer copies the JAR into
 `<druid-home>/extensions/fractalsql-druid/`, installs the daemon and tools under `/usr/local` (`--prefix` changes
@@ -320,17 +317,14 @@ setup is in **[docs/reasoning-setup.md](reasoning-setup.md)**.
 
 ### Build it yourself
 
-From the repo root: the native shim for your platform first, then the JAR, which packages the shim.
+From the repo root:
 
 ```bash
-# one of: linux-x86_64, linux-aarch64, darwin-x86_64, darwin-arm64
-sh druid-extension/src/main/native/build-native-linux.sh linux-x86_64
 mvn -f druid-extension/pom.xml package
 ```
 
-This needs JDK 17 or newer and Maven 3.9 or newer. On Java 24 and newer the JVM warns when native code loads; add
-`--enable-native-access=ALL-UNNAMED` to the Druid JVM options (`JAVA_OPTS` for the Druid image) to silence it. The
-daemon's launchers already pass it. The module's build reference is
+This needs JDK 17 or newer (JDK 21 to build against Druid 38) and Maven 3.9 or newer. The extension loads no native
+code, so the Druid JVM needs no extra options. The module's build reference is
 [druid-extension/README.md](../druid-extension/README.md).
 
 To run the tests:
@@ -343,7 +337,8 @@ To run the tests:
 ```
 
 The gates that run against a live cluster need Docker and skip loudly when no daemon is reachable. `build_test.sh` also
-has sanitizer, coverage, fuzz, fault and profile modes for the native code (see the usage comment at the top of the
+has coverage, fuzz, fault and memory-profile modes, and modes that run the Java
+programs with assertions on (see the usage comment at the top of the
 script).
 
 ---

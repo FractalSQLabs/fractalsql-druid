@@ -4,6 +4,7 @@
  */
 package com.fractalsqlabs.fractalsql.druid;
 
+import com.fractalsqlabs.fractalsql.core.CoreContext;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -263,9 +264,8 @@ final class FractalSqlAgents2 {
         final double[] baseline = vector(service, args, "baseline_vec");
         final int k = integer(args, "k", 5);
 
-        NativeLoader.load();
         final double[] out = new double[FractalFn.OUT_SIZE];
-        final double sharpe = Native.callFn(
+        final double sharpe = Core.callFn(
                 8, mu, mu.length, cov, cov.length, null, 0, cardinality, 0, 0, out);
 
         // The nearest stored allocation to the optimized weights, by the
@@ -310,6 +310,23 @@ final class FractalSqlAgents2 {
             return ((Number) value).intValue();
         }
         return fallback;
+    }
+
+    /** Whether a switch argument is on: true, or a number other than zero. Absent means off. */
+    static boolean flag(Map<String, Object> args, String name)
+    {
+        final Object value = args.get(name);
+        if (value instanceof Boolean) {
+            return (Boolean) value;
+        }
+        if (value instanceof Number) {
+            return ((Number) value).intValue() != 0;
+        }
+        if (value == null) {
+            return false;
+        }
+        final String text = value.toString().trim();
+        return "1".equals(text) || "true".equalsIgnoreCase(text);
     }
 
     /** A numeric argument, or a fallback. */
@@ -399,9 +416,8 @@ final class FractalSqlAgents2 {
         if (series.length == 0) {
             return Double.NaN;
         }
-        NativeLoader.load();
         final double[] out = new double[FractalFn.OUT_SIZE];
-        return Native.callFn(2, series, series.length, null, 0, null, 0, window, 0, 0, out);
+        return Core.callFn(2, series, series.length, null, 0, null, 0, window, 0, 0, out);
     }
 
     /** The core's DFA exponent for a series. */
@@ -410,17 +426,15 @@ final class FractalSqlAgents2 {
         if (series.length == 0) {
             return Double.NaN;
         }
-        NativeLoader.load();
         final double[] out = new double[FractalFn.OUT_SIZE];
-        return Native.callFn(1, series, series.length, null, 0, null, 0, 0, 0, 0, out);
+        return Core.callFn(1, series, series.length, null, 0, null, 0, 0, 0, 0, out);
     }
 
     /** The core's morphological complexity for a point cloud. */
     static double[] morphology(double[] points, int dim)
     {
-        NativeLoader.load();
         final double[] out = new double[FractalFn.OUT_SIZE];
-        final double dimension = Native.callFn(
+        final double dimension = Core.callFn(
                 7, points, points.length, null, 0, null, 0, dim, 0, 0, out);
         return new double[]{dimension, out.length > 0 ? out[0] : Double.NaN};
     }
@@ -437,19 +451,18 @@ final class FractalSqlAgents2 {
     /** The cosine distance between two vectors. */
     static double distance(double[] a, double[] b)
     {
-        return Native.cosineDistance(a, b);
+        return Core.cosineDistance(a, b);
     }
 
     /** The SFS-refined point for a query. */
     static double[] refine(double[] query, int iterations, int population)
     {
-        NativeLoader.load();
-        final long ctx = Native.newSovereign();
+        final CoreContext ctx = Core.newSovereign();
         try {
             final String params = "{\"iterations\":" + iterations
                     + ",\"population_size\":" + population
                     + ",\"diffusion_factor\":2,\"walk\":0.5,\"no_corpus\":true}";
-            final byte[] result = Native.searchPtr(
+            final byte[] result = Core.searchPtr(
                     ctx, query, 1, query.length, query, query.length, 1,
                     params.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             if (result == null) {
@@ -461,7 +474,7 @@ final class FractalSqlAgents2 {
             }
             return refined;
         } finally {
-            Native.free(ctx);
+            Core.free(ctx);
         }
     }
 

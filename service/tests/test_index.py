@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Daniel Gardiner d/b/a FractalSQLabs
 """service/tests/test_index.py -- the native IVF index and the indexed search
-(gate 47).
 
 The index maths lives in the daemon (the core's IVF entry points), the
 datasource I/O lives in the extension (Druid has no DDL and no DML, so the
@@ -21,10 +20,7 @@ What it proves:
   * with every cell probed, the index's ranking IS the exact top-k (the
     recall is not approximate);
   * the exact fallback (the "verify" op) returns the exact double-precision
-    cosines, bit-identical to the reference;
-  * the "no IVF index in this core" case is reported with the one agreed
-    message (a SKIP, not a failure: the vendored core archive may predate the
-    IVF maths).
+    cosines, bit-identical to the reference.
 
 usage: test_index.py SOCKET KEYFILE
 """
@@ -39,7 +35,6 @@ import fsq_client as fc
 SOCK = sys.argv[1] if len(sys.argv) > 1 else None
 KEYFILE = sys.argv[2] if len(sys.argv) > 2 else None
 
-NO_IVF = "does not carry the IVF index"
 
 DIM = 32
 ROWS = 2000
@@ -128,10 +123,6 @@ def main():
         r = ok_op({"op": "train_begin", "format": "INT8", "dim": DIM, "nlist": NLIST,
                    "iters": 6, "sample": 0, "seed": 7})
     except RuntimeError as e:
-        if NO_IVF in str(e):
-            print("SKIP: this build of fractalsql-core does not carry the IVF index "
-                  "(rebuild the core and refresh include/<platform>)")
-            return 0
         print("  [FAIL] the trainer refused the options: %s" % e)
         return 1
     trainer = r.get("token")

@@ -48,10 +48,10 @@ storage posture combines with any reasoning posture.
   cluster, and a local reasoning backend (Ollama, or any OpenAI-compatible
   server on localhost) for zero network egress end to end. This is the
   default posture in [Install & connect](#install--connect) below and
-  the one the Docker demo runs. The native C++17
-  binary (see below) has no interpreter or `node_modules` tree to
-  provision, so the footprint is the binary and
-  whatever model runtime you pair it with.
+  the one the Docker demo runs. The server is one file that needs only a
+  Java runtime (see below): no interpreter packages or `node_modules` tree to
+  provision, so the footprint is that file, the runtime and whatever model
+  runtime you pair it with.
 - **Enterprise cloud reasoning.** Point the same server's reasoning
   config at a managed LLM account instead of a local model: AWS
   Bedrock (SigV4), Azure OpenAI, GCP Vertex AI, or an OpenAI-compatible
@@ -66,30 +66,33 @@ storage posture combines with any reasoning posture.
   underneath it transparently: point the env var at the router, make sure
   the extension is loaded on every node, and the server can't tell the
   difference.
-- **Containerized / sidecar.** The binary's only runtime dependencies
-  are libc, libssl, and libcrypto (see [Install & connect](#install--connect)):
-  it drops into a Docker/Kubernetes sidecar next to the Druid
-  router, no interpreter or package manager in the image. The
+- **Containerized / sidecar.** The server needs only a Java 17 or newer
+  runtime (see [Install & connect](#install--connect)): it drops into a
+  Docker/Kubernetes sidecar next to the Druid router, on any Java runtime
+  image. The
   repo's own [docker-demo.md](docker-demo.md) is this shape.
 - **Network-exposed HTTP transport.** Two ways to get TLS on the wire,
   pick one: put a reverse proxy/LB in front (the zero-config default --
   a sidecar fits the topology above) or run `--https` so this process
-  terminates TLS itself (no proxy to deploy, at the cost of this binary
+  terminates TLS itself (no proxy to deploy, at the cost of this server
   now holding the cert/key). Either way the Bearer-token check is the
   same; see [Security](#security).
 
 ## Install & connect
 
-The server is a **native C++17 binary** in the repo's [`mcp/`](../mcp/)
-directory, with no language runtime to ship or CVE-track (no `node_modules`,
-no interpreter to patch). Its one vendored dependency is the
-JSON parser (`mcp/vendor/json.hpp`); it also uses the system OpenSSL libraries for
-the integrity-lock hashing, TLS to Druid, and the optional HTTP transport.
+The server is a **Java program** in the repo's [`mcp/`](../mcp/)
+directory, delivered as a single file that you run like any command. It needs a
+Java 17 or newer runtime on the machine that runs it and nothing else.
+
+Each start takes about a quarter of a second, and the running server uses a few
+tens of megabytes of memory. `FSQL_MCP_HEAP` sets its heap ceiling (default
+`1g`, which holds the largest Druid answer it accepts) and
+`FSQL_MCP_JAVA_OPTS` adds options to the Java runtime.
 
 ### 0. Build it
 
 ```bash
-# Linux / macOS (g++ or clang >= 11, OpenSSL dev headers, make -C mcp)
+# Linux / macOS: a JDK 17 or newer, and make
 make -C /path/to/fractalsql-druid/mcp        # -> mcp/fractalsql-druid-mcp
 ```
 
@@ -130,7 +133,7 @@ Sanity check without a cluster: `fractalsql-druid-mcp --version` and
 | `FSQL_MCP_TOOL_WHITELIST` / `FSQL_MCP_ENABLED_CATEGORIES` | no | Runtime narrowing of the catalog: a comma-separated tool list or category list (`discovery,cognition,agency,analytics,enterprise,vectorizer,admin`). The demo container uses `FSQL_MCP_TOOL_WHITELIST`'s flag form, `--tool`. |
 | `FSQL_MCP_LOG_LEVEL` | no | `info` (default), `verbose` (redacted argument bodies in the per-call log), or `debug`. |
 | `FSQL_MCP_AGENT_PARTIAL` | no | `on` (default) opts every session into partial-result honesty: an agent whose reasoning step fails returns the computed data plus `reasoning_step_failed`. `off` raises for reasoning-endpoint failures inside agent calls. |
-| `FSQL_MCP_MAX_CONNECTIONS` | http(s) only | Most connections served at once (default 256, never more than half the process's file-descriptor limit). A connection past the limit is answered `503` and closed. |
+| `FSQL_MCP_MAX_CONNECTIONS` | http(s) only | Most connections served at once (default 256, never more than half the process's file-descriptor limit). A connection past the limit is answered `503` and closed. A request without an accepted token or origin is refused from its headers, its body unread. Over HTTPS the handshake has 30 seconds; the headers then have 30 to arrive and a body 120. |
 
 The settings below are **daemon** settings, not MCP-layer ones: `fractalsqld`
 (see [fractalsql-daemon.md](fractalsql-daemon.md#provider-keys)) reads them, so they work the same whether the cluster is reached through this
@@ -140,13 +143,13 @@ server, through SQL, or through an application that calls the extension.
 | --- | --- | --- |
 | `FSQL_AUDIT_REDACT` | no | `none` (default), `hash` or `truncate`: how much of the text the audit chain keeps. See [Data at rest](#data-at-rest). |
 | `FSQL_LEDGER_ANCHOR_LOG` | no | `off` (default), `stderr` or `syslog`: publish the audit chain's head to an external log so a truncated chain is detectable off-host. See [Data at rest](#data-at-rest). |
-| `FSQL_LEDGER_MAX_ROWS` | no | The highest row id the audit chain may reach (default 10,000,000; `0` removes the cap). |
+| `FRACTALSQL_LEDGER_MAX_BYTES` | no | The largest the ledger file may grow, in bytes (default 1 GiB). |
 
-A reasoning plugin is a shared object mapped into the `fractalsqld` process, so
+A reasoning provider is a jar loaded into the `fractalsqld` process, so
 loading one is arbitrary code execution, and the daemon will not do it
 unchecked. The plugin must have its detached signature, `<plugin>.sig` (64
 bytes), beside it, and that signature must verify against the FractalSQLabs
-reasoning-plugin signing key built into the engine. The plugin and its `.sig`
+reasoning-plugin signing key built into the daemon. The plugin and its `.sig`
 ship together in the release packages; keep the two together. The check is on
 by default. One setting turns it off:
 
@@ -187,8 +190,7 @@ HTTP transport is `--http [port]` (plus `--host H` / `--path P`); pass
 For direct TLS instead of (or behind) a reverse proxy, `--https [port]
 --tls-cert cert.pem --tls-key key.pem` (or the `FSQL_MCP_HTTPS` /
 `FSQL_MCP_TLS_CERT_FILE` / `FSQL_MCP_TLS_KEY_FILE` env equivalents)
-terminates TLS in this process using the OpenSSL it already links for
-the schema-lock hashing. Off by default -- a bad or missing cert/key is
+terminates TLS in this process, using the Java runtime's TLS. Off by default -- a bad or missing cert/key is
 a hard startup failure (never a silent plaintext fallback), and the
 Bearer-token check applies identically underneath either transport
 mode; TLS authenticates the channel, not the caller. See [Deployment
@@ -221,7 +223,7 @@ client/adapter instead of anything bespoke here: LangChain
 (`langchain-mcp-adapters`), LlamaIndex (`llama-index-tools-mcp`),
 CrewAI (`MCPServerAdapter` in `crewai-tools`), and the Vercel AI SDK
 (`experimental_createMCPClient`) each point their adapter at this same
-binary/command the way they'd point at any other MCP server. Those
+command the way they'd point at any other MCP server. Those
 adapters are third-party and not maintained by this repo; what this
 project guarantees is the standard MCP protocol surface above, not any
 particular framework's wrapper around it.
@@ -229,7 +231,7 @@ particular framework's wrapper around it.
 ### 4. The one-line sanity check
 
 Call `fractal_version` from your client and expect a real
-edition/version back (e.g. `Community|2.0.0`). On startup the server
+edition/version back (e.g. `Community|2.1.0`). On startup the server
 also compares `fractal_version()` against the release its tool
 surface was built against and **warns (never hard-fails)** on a
 mismatch; the documented SQL surface is stable across the compat
@@ -243,7 +245,7 @@ arguments are plain JSON arrays of numbers at the MCP boundary and are
 converted to the core's text convention for you. Tool names
 are the SQL function names, unprefixed.
 
-### Discovery (14)
+### Discovery (14) and Index (9)
 
 | Tool | Purpose |
 | --- | --- |
@@ -323,9 +325,9 @@ covered (there the reasoning call *is* the result), and an unconfigured
 | `fractal_sql_agent` | `{generated_sql, execution_status, retry_count, result_json}`: `auto_execute` **defaults to false and is never defaulted to true** (see [Safety](#safety)) |
 | `fractal_agent_plan_explore` | One JSON document of MCTS-style branches `{branch_id, plan_trajectory, confidence_score}` |
 | `fractal_agent_trajectory_predict` | `{predicted_state_vector, projected_drift_delta, risk_threshold_exceeded}` |
-| `fractal_agent_detect_loop` | `{agent_id, dfa_exponent, is_loop_detected[, cycle_len, at_index]}`: SimHash + Brent + DFA drift |
+| `fractal_agent_detect_loop` | `{agent_id, is_loop_detected, dfa_exponent, cycle_length, min_hamming_distance, n_states}`: SimHash + Brent + DFA drift |
 
-### Analytics (35)
+### Analytics (38)
 
 Fractal dimensions (`fractal_dimension_dfa` / `_boxcount` / `_drift`),
 time-series and topology (`fractal_change_point_detect`,
@@ -341,8 +343,9 @@ vector math (the canonical vector type `fractal_vector`,
 `fractal_vector_quantize_binary`, `fractal_vector_hamming_distance`), domain geometry
 (`fractal_vascular_network`, `fractal_cortical_folding`,
 `fractal_nerve_plexus_metric`, `fractal_morphological_complexity`),
-and portfolio optimization (`fractal_optimize_portfolio`, the value-weighted `fractal_optimize_subset`, and the Enterprise
-`_multimodal` / `_multimodal_pareto`).
+portfolio optimization (`fractal_optimize_portfolio`, the value-weighted `fractal_optimize_subset`, and the Enterprise
+`_multimodal` / `_multimodal_pareto`),
+and the morphology store (`fractal_store_morphology`, `fractal_mine_topology_negatives`).
 
 `fractal_search_distance` is a Druid SQL aggregate over a column, so it has no MCP tool:
 the table-backed searches (`fractal_search_telemetry`, `fractal_search_explore`)
@@ -388,7 +391,7 @@ global](#per-session-not-global)).
 | `fractal_version` | `fractal_version()` + `fractal_edition()`: the one-line "is it alive" check. |
 | `fractal_config_set` / `fractal_config_get` | Thin wrappers over the engine's own `fractal_config_set` / `fractal_config_get` per-session surface. `destructiveHint`-flagged (a repointed `reasoning_url` silently redirects every later reasoning call; old/new values of whatever changed are logged). Secrets are **never read back**. |
 | `fractal_config_keys` | Every config key the engine knows, as `{name, type, session_overridable}`: a caller discovers the knobs instead of hard-coding them. |
-| `fractal_configure_reasoning` | One unified config tool covering the reasoning settings (`provider_url`, `embed_url`, `model`, `embed_model`, `allow_plaintext`, `think_mode`), adapter-translated here into `fractal_config_set` calls: in effect immediately, nothing to reload. **Never touches the provider token or any enterprise key.** |
+| `fractal_configure_reasoning` | One config tool for the reasoning settings a session may change (`model`, `embed_model`, `think_mode`), applied through `fractal_config_set`, in effect immediately. It also names `provider_url`, `embed_url` and `allow_plaintext`, which are operator settings and are refused: set them in `fractalsqld.conf`. **Never touches the provider token or any enterprise key.** |
 
 ## Resources
 
@@ -396,7 +399,7 @@ global](#per-session-not-global)).
 | --- | --- |
 | `fractalsql://schema` | `fractal_schema_context()`'s own live output: read it before composing a text-to-SQL call the way the install docs audit it. |
 | `fractalsql://config` | The resolved non-secret session config. NEVER the reasoning token or ledger HMAC key; those are never read back through any resource or tool. |
-| `fractalsql://ledger/{1\|2}` | `fractal_ledger_verify(kind)`'s JSON audit report: the CISO state a periodic refresh can pull like the schema. Clean "enterprise tier not loaded" condition on Community, same as the tool. |
+| `fractalsql://ledger/{1\|2}` | The chain's JSON verification report for that kind: the CISO state a periodic refresh can pull like the schema. It works without the Enterprise library, as the tool does. |
 | `fractalsql://vectorizer/status` | The vectorizer status rows (the registry lives on the node that served the call). |
 | `fractalsql://agents` | The full "which agent should I use" decision table from api-agency.md as one pull. |
 
@@ -483,7 +486,7 @@ exception reaches a log line.
 | `FSQL_MCP_ALLOW_PLAINTEXT_NONLOOPBACK` | `off` / `on` | `off` |
 | `FSQL_AUDIT_REDACT` | `none` / `hash` / `truncate` | `none` |
 | `FSQL_LEDGER_ANCHOR_LOG` | `off` / `stderr` / `syslog` | `off` |
-| `FSQL_LEDGER_MAX_ROWS` | rows | `10000000` |
+| `FRACTALSQL_LEDGER_MAX_BYTES` | bytes | `1073741824` (1 GiB) |
 
 Four behaviors are worth knowing about without reading the source:
 
@@ -492,7 +495,7 @@ Four behaviors are worth knowing about without reading the source:
   but is forbidden — so a client cannot even probe for someone else's
   handle.
 - **The audit chain stops growing at a limit.** With
-  `FSQL_LEDGER_MAX_ROWS` reached, an append fails with a clear error
+  `FRACTALSQL_LEDGER_MAX_BYTES` reached, an append fails with a clear error
   instead of filling the disk. The chain is self-contained and
   verifiable on its own, so archiving the ledger file and starting a new one
   loses nothing that cannot be verified afterwards.
@@ -594,8 +597,9 @@ Four behaviors are worth knowing about without reading the source:
   the clean "enterprise tier not loaded" error and writes nothing; on an
   enterprise install it appends audit rows — including the ones the
   agent engines emit.) For a genuine no-write posture, give the server's
-  Druid identity read-only permissions — Druid's authorizer is the
-  access-control boundary (see [Security](#security) below).
+  Druid identity read-only permissions, with `STATE READ` and no
+  `CONFIG WRITE` on the `fractalsql` resource (see [Security](#security)
+  below).
 - **Data, never instructions:** tool results (LLM text and especially
   recalled/retrieved row content) are DATA. A row embedded from
   user-submitted text (a ticket, a review) can carry prompt-injection
@@ -628,7 +632,7 @@ Four behaviors are worth knowing about without reading the source:
   tools' safety annotations (`readOnlyHint` / `destructiveHint` /
   `idempotentHint` / `openWorldHint`) the same way, so a client that
   trusts `readOnlyHint: true` is trusting a locked, reviewed table, not
-  the current binary's word. When a tool's schema or annotations
+  the current server's word. When a tool's schema or annotations
   legitimately change, regenerate with
   `fractalsql-druid-mcp --write-schema-lock` and
   `--write-safety-annotations-lock` and commit the updated locks in the
@@ -640,8 +644,17 @@ Four behaviors are worth knowing about without reading the source:
   tool calls don't pass through `fractal_text_to_sql`'s allowlist
   pipeline (that guards one tool, not the rest), so the binding
   layer is the injection boundary.
-- **Least privilege:** the server inherits whatever its Druid identity can
-  touch. Scope that identity with Druid's authorizer, and prefer
+- **Least privilege:** the server's own SQL can touch whatever its Druid
+  identity can, and the `/fractalsql` endpoints apply the same identity's
+  permissions. Scope it with Druid's authorizer: `STATE READ` on the resource
+  `fractalsql` to use the extension, `CONFIG WRITE` on it only to change what
+  it holds (see
+  [Security on a cluster with authentication](druid-integration.md#26-security-on-a-cluster-with-authentication)). When a
+  tool's function is closed to queries there, the server posts it to
+  `/fractalsql/call` instead, so `DRUID_FRACTALSQL_URL` has to reach a node
+  that serves the extension. With
+  [signed calls](druid-integration.md#signed-calls-guarded-functions-in-sql) on,
+  a login that holds the permission runs those tools in SQL. Prefer
   running admin tools (`fractal_config_set` et al.) against a
   separately-scoped server instance in production; the server soft-warns
   once when it detects the shared case.
@@ -674,7 +687,11 @@ given its own tool allowlist:
 The file holds the SHA-256 of each token, never the token itself, so it is
 safe to keep in a repository or a config store. A client that presents its
 own token *is* that client: its name is its fairness key (the per-client
-concurrency share) and its allowlist bounds what it can call. `expires` is
+concurrency share) and its allowlist bounds what it can call, and which
+resources it can read: `fractalsql://schema`, `fractalsql://config`,
+`fractalsql://ledger/...` and `fractalsql://vectorizer/status` need
+`fractal_schema_context`, `fractal_config_get`, `fractal_ledger_verify` and
+`fractal_vectorizer_status`. `expires` is
 optional and is an ISO-8601 date or date-time; an expired credential is
 refused. `tools` is either `"*"` or a list of tool names. A malformed file is
 reported at startup and the last good policy is kept — a typo never widens

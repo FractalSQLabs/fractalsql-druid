@@ -27,36 +27,50 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [java-kotlin, c-cpp, python, actions]
+        language: [java-kotlin, python, actions]
 
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
+      - name: Cache the Maven repository
+        if: matrix.language == 'java-kotlin'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ~/.m2/repository
+          key: m2-${{ runner.os }}-${{ runner.arch }}-${{ env.FSQL_DRUID_VERSION || '38.0.0' }}-${{ hashFiles('druid-extension/pom.xml') }}
+          restore-keys: m2-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Initialize CodeQL
         uses: github/codeql-action/init@24c54180a607b1449ed407dd24f251e4e9147c8d  # v4
         with:
           languages: ${{ matrix.language }}
-          build-mode: ${{ (matrix.language == 'java-kotlin' || matrix.language == 'c-cpp') && 'manual' || 'none' }}
+          build-mode: ${{ matrix.language == 'java-kotlin' && 'manual' || 'none' }}
 
       - name: Install build dependencies
-        if: matrix.language == 'java-kotlin' || matrix.language == 'c-cpp'
+        if: matrix.language == 'java-kotlin'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential libssl-dev python3 maven
+          sudo apt-get install -y --no-install-recommends make python3 maven unzip
           echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
 
       - name: "Build the extension (Java)"
         if: matrix.language == 'java-kotlin'
         run: |
           make -C service jvm-jar
-          cd druid-extension && mvn -q -B package -DskipTests
-
-      - name: "Build the daemon, its JNI library and the MCP server (C and C++)"
-        if: matrix.language == 'c-cpp'
-        run: |
-          make -C service all jvm-native
           make -C mcp
+          cd druid-extension
+          # a package repository that rate-limits the build is not the analysis's fault: try again, force
+          # the update of whatever the last attempt could not fetch, and then ask the mirror
+          for attempt in 1 2 3; do
+            case "$attempt" in
+              1) mvn -q -B package -DskipTests && break ;;
+              2) mvn -q -B -U package -DskipTests && break ;;
+              *) mvn -q -B -U -s ../scripts/ci/maven-mirror-settings.xml package -DskipTests && break ;;
+            esac
+            [ "$attempt" = 3 ] && exit 1
+            echo "the build did not fetch everything; trying again in 20s"; sleep 20
+          done
 
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@24c54180a607b1449ed407dd24f251e4e9147c8d  # v4

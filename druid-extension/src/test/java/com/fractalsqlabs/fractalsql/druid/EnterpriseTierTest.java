@@ -163,13 +163,28 @@ public class EnterpriseTierTest {
     }
 
     @Test
-    void theReadOnlyPostureLatchesOnFirstUse() throws Exception
+    void aReadOnlyNodeIsLatchedFromTheStartAndStillLoads() throws Exception
     {
         fake.close();
         start("druid.fractalsql.ledger.read_only", "true");
-        assertFalse(ent.destructiveLocked());
-        assertThrows(IllegalStateException.class, () -> ent.flush());
         assertTrue(ent.destructiveLocked());
+        final int asked = fake.calls.get();
+        for (java.util.concurrent.Callable<Object> c : new java.util.concurrent.Callable[]{
+            () -> ent.flush(), () -> ent.compact(), () -> ent.resetSoft(), () -> ent.resetHard(),
+            () -> {
+                ent.auditLog("decision", "{}");
+                return null;
+            }}) {
+            assertTrue(assertThrows(IllegalStateException.class, c::call).getMessage().contains("locked"));
+        }
+        // refused here: the daemon was not asked, so its latch is not set and loading still works
+        assertEquals(asked, fake.calls.get());
+        fake.forcedInt = 1L;
+        assertEquals(2, ent.load());
+        // an explicit lock still reaches the daemon, and reports that the node was already latched
+        final int beforeLock = fake.calls.get();
+        assertFalse(ent.lockDestructive());
+        assertTrue(fake.calls.get() > beforeLock);
     }
 
     @Test

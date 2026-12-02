@@ -4,6 +4,7 @@
  */
 package com.fractalsqlabs.fractalsql.druid;
 
+import com.fractalsqlabs.fractalsql.core.CoreContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.inject.Inject;
 import com.google.inject.Provider;
@@ -33,6 +34,7 @@ public class FractalSqlService {
     private final ReasoningBridge reasoning;
     private final Properties properties;
     private final ObjectMapper mapper = new ObjectMapper();
+    private final FractalSqlReads reads;
 
     @Inject
     public FractalSqlService(
@@ -43,6 +45,13 @@ public class FractalSqlService {
         this.config = config;
         this.reasoning = reasoning;
         this.properties = properties.get();
+        this.reads = new FractalSqlReads(config.readMaxBytes());
+    }
+
+    /** Counts what this thread reads and keeps until the result is closed: the time of one request. */
+    FractalSqlReads.Hold holdReads()
+    {
+        return reads.hold();
     }
 
     /**
@@ -93,6 +102,42 @@ public class FractalSqlService {
         return config.agentUseIndexMode() != 0;
     }
 
+    private volatile FractalSqlSessions sessions;
+
+    /** The session overlay, which holds the results a caller has set aside. */
+    void setSessions(FractalSqlSessions sessions)
+    {
+        this.sessions = sessions;
+    }
+
+    /** Sets a result aside, as {@code fractal_isolate_background()} does. */
+    void isolate(long docId)
+    {
+        final FractalSqlSessions held = sessions;
+        if (held != null) {
+            held.isolate(docId);
+        }
+    }
+
+    /**
+     * Applies druid.fractalsql.auto_execute to a request to run model-written SQL, before the model is called.
+     *
+     * @return whether a statement to be run may not call the model ("strict")
+     */
+    boolean admitExecution(String agent, boolean asked)
+    {
+        if (!asked) {
+            return false;
+        }
+        final String mode = config.autoExecuteMode();
+        if (mode.equals("off")) {
+            throw new IllegalArgumentException("fractalsql: " + agent + ": execution is disabled "
+                    + "(druid.fractalsql.auto_execute is off); call with auto_execute false to get the validated SQL "
+                    + "without running it");
+        }
+        return mode.equals("strict");
+    }
+
     /** 0 off, 1 on, 2 auto (an index only when ready, calibrated and over agent_index_min_rows; otherwise scans exactly). */
     public int agentUseIndexMode()
     {
@@ -130,28 +175,119 @@ public class FractalSqlService {
      * not a query runner), so the service asks its own node over
      * loopback.
      *
+     * <p>The query carries the credentials of whoever is being served, so Druid applies their permissions to it. The
+     * extension has no account of its own: outside a request, a cluster with authentication refuses the query.
+     *
      * <p>A loopback call from a request thread is a bounded risk: the
      * broker's worker pool must have a spare thread. It is fine for the
      * service's own traffic and is another reason the production home
      * for this tier is the daemon rather than the broker.
      *
      * @return the rows, as a list of maps
+     * @throws IllegalStateException when the query fails, or its rows pass {@code read.max_bytes}
      */
-    @SuppressWarnings("unchecked")
     public java.util.List<Map<String, Object>> query(String sql) throws Exception
     {
-        final Reply response = send("POST", localSqlUrl(),
-                mapper.writeValueAsString(java.util.Map.of("query", sql, "resultFormat", "object")));
-        if (response.status != 200) {
-            throw new IllegalStateException(
-                    "the SQL endpoint answered " + response.status + ": " + response.body);
-        }
-        final com.fasterxml.jackson.databind.JsonNode rows = mapper.readTree(response.body);
         final java.util.List<Map<String, Object>> out = new java.util.ArrayList<>();
-        for (com.fasterxml.jackson.databind.JsonNode row : rows) {
-            out.add(mapper.convertValue(row, Map.class));
-        }
+        forEachRow(sql, row -> {
+            out.add(row);
+            return FractalSqlReads.Take.KEEP;
+        });
         return out;
+    }
+
+    /** Runs a query and hands over its rows one at a time, so that only what the handler keeps stays in memory. */
+    @SuppressWarnings("unchecked")
+    void forEachRow(String sql, FractalSqlReads.Handler<Map<String, Object>> handler) throws Exception
+    {
+        try (Answer answer = ask(sql, "object")) {
+            reads.rows(answer.body, mapper, (Class<Map<String, Object>>) (Class<?>) Map.class, handler);
+        }
+    }
+
+    /** The same, with each row as its values in the order the query selects them. */
+    @SuppressWarnings("unchecked")
+    void forEachValues(String sql, FractalSqlReads.Handler<java.util.List<Object>> handler) throws Exception
+    {
+        try (Answer answer = ask(sql, "array")) {
+            reads.rows(answer.body, mapper, (Class<java.util.List<Object>>) (Class<?>) java.util.List.class, handler);
+        }
+    }
+
+    /** A query's answer, once the SQL endpoint has accepted it. */
+    private Answer ask(String sql, String format) throws java.io.IOException
+    {
+        final Answer answer = open("POST", localSqlUrl(),
+                mapper.writeValueAsString(java.util.Map.of("query", sql, "resultFormat", format)));
+        if (answer.status != 200) {
+            try (answer) {
+                throw new IllegalStateException(
+                        "the SQL endpoint answered " + answer.status + ": " + answer.text());
+            }
+        }
+        return answer;
+    }
+
+    /**
+     * Runs a query and keeps its answer in a file, so that work over many rows holds only those in hand, and can pass
+     * over the same rows twice.
+     *
+     * @throws IllegalStateException when the answer is longer than {@code index.max_spool_bytes}
+     */
+    RowFile spool(String sql) throws Exception
+    {
+        final long ceiling = config.operatorLong("index.max_spool_bytes");
+        final java.nio.file.Path file = java.nio.file.Files.createTempFile("fractalsql-rows-", ".json");
+        boolean whole = false;
+        try (Answer answer = ask(sql, "object");
+                java.io.OutputStream out = java.nio.file.Files.newOutputStream(file)) {
+            final byte[] buffer = new byte[1 << 16];
+            long length = 0;
+            for (int n = answer.body.read(buffer); n >= 0; n = answer.body.read(buffer)) {
+                length += n;
+                if (ceiling > 0 && length > ceiling) {
+                    throw new IllegalStateException("fractalsql: the rows of this datasource take more than " + ceiling
+                            + " bytes of temporary disk (druid.fractalsql.index.max_spool_bytes)");
+                }
+                out.write(buffer, 0, n);
+            }
+            whole = true;
+        } finally {
+            if (!whole) {
+                java.nio.file.Files.deleteIfExists(file);
+            }
+        }
+        return new RowFile(file);
+    }
+
+    /** Rows kept in a temporary file, which only the node's user can read; closing removes it. */
+    class RowFile implements AutoCloseable {
+        private final java.nio.file.Path file;
+
+        RowFile(java.nio.file.Path file)
+        {
+            this.file = file;
+        }
+
+        java.nio.file.Path path()
+        {
+            return file;
+        }
+
+        /** One pass over the rows. */
+        @SuppressWarnings("unchecked")
+        void forEach(FractalSqlReads.Handler<Map<String, Object>> handler) throws Exception
+        {
+            try (java.io.InputStream in = java.nio.file.Files.newInputStream(file)) {
+                reads.rows(in, mapper, (Class<Map<String, Object>>) (Class<?>) Map.class, handler);
+            }
+        }
+
+        @Override
+        public void close() throws java.io.IOException
+        {
+            java.nio.file.Files.deleteIfExists(file);
+        }
     }
 
     /**
@@ -223,6 +359,12 @@ public class FractalSqlService {
     // 1024 bytes). The service already reaches SQL, so it reads the
     // column itself and calls the core.
 
+    /** A caller's parameters for an exploration, held to the operator's search budget. */
+    String exploreParams(String caller)
+    {
+        return config.cappedSearchParams(caller);
+    }
+
     /**
      * Read a datasource's vector column, with an optional identity
      * column beside it.
@@ -232,6 +374,7 @@ public class FractalSqlService {
      * @param idColumn the column holding the row's identity, or null
      * @param filter an optional SQL predicate
      * @return the rows: each a vector, and its identity when asked for
+     * @throws IllegalArgumentException when there are more rows than {@code search.max_rows} allows
      */
     public List<Object[]> corpusRows(
             String datasource,
@@ -239,16 +382,45 @@ public class FractalSqlService {
             String idColumn,
             String filter) throws Exception
     {
+        return corpusRows(datasource, vectorColumn, idColumn, filter, null);
+    }
+
+    /**
+     * The same, with one more column read beside each row.
+     *
+     * @param labelColumn the further column, or null; its value is each row's third element
+     */
+    List<Object[]> corpusRows(
+            String datasource,
+            String vectorColumn,
+            String idColumn,
+            String filter,
+            String labelColumn) throws Exception
+    {
         final StringBuilder sql = new StringBuilder("SELECT ");
         sql.append('"').append(vectorColumn.replace("\"", "\"\"")).append('"');
         if (idColumn != null && !idColumn.isEmpty()) {
             sql.append(", \"").append(idColumn.replace("\"", "\"\"")).append('"');
         }
+        if (labelColumn != null && !labelColumn.equals(idColumn) && !labelColumn.equals(vectorColumn)) {
+            sql.append(", \"").append(labelColumn.replace("\"", "\"\"")).append('"');
+        }
         sql.append(" FROM \"").append(datasource.replace("\"", "\"\"")).append('"');
         if (filter != null && !filter.isEmpty()) {
             sql.append(" WHERE ").append(filter);
         }
+        // One row past the ceiling is enough to know the search is too large, without reading the rest.
+        final long ceiling = config.operatorLong("search.max_rows");
+        if (ceiling > 0 && ceiling < Long.MAX_VALUE) {
+            sql.append("\nLIMIT ").append(ceiling + 1);
+        }
         final List<Map<String, Object>> rows = query(sql.toString());
+        if (ceiling > 0 && rows.size() > ceiling) {
+            throw new IllegalArgumentException("fractalsql: \"" + datasource + "\" has more than " + ceiling
+                    + " rows to search, which is more than one search may read into this node. Search it through an index "
+                    + "(POST /fractalsql/index with the action \"create\" once, then \"search\"), narrow the rows with a "
+                    + "filter where the call takes one, or raise druid.fractalsql.search.max_rows");
+        }
         final List<Object[]> out = new ArrayList<>();
         for (Map<String, Object> row : rows) {
             final Object vector = row.get(vectorColumn);
@@ -258,7 +430,7 @@ public class FractalSqlService {
                 continue;
             }
             final Object id = idColumn == null || idColumn.isEmpty() ? null : row.get(idColumn);
-            out.add(new Object[]{parsed, id});
+            out.add(labelColumn == null ? new Object[]{parsed, id} : new Object[]{parsed, id, row.get(labelColumn)});
         }
         return out;
     }
@@ -420,7 +592,7 @@ public class FractalSqlService {
                     continue;
                 }
             }
-            scored.add(new double[]{Native.cosineDistance(v, query)});
+            scored.add(new double[]{Core.cosineDistance(v, query)});
             ids.add(row[1]);
         }
         final Integer[] order = new Integer[scored.size()];
@@ -556,6 +728,46 @@ public class FractalSqlService {
         }
     }
 
+    /** An HTTP answer still to be read; closing it ends the connection. */
+    private static final class Answer implements AutoCloseable
+    {
+        final int status;
+        final java.io.InputStream body;
+        private final java.net.HttpURLConnection connection;
+
+        Answer(java.net.HttpURLConnection connection) throws java.io.IOException
+        {
+            this.connection = connection;
+            this.status = connection.getResponseCode();
+            final java.io.InputStream in =
+                    status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+            this.body = in == null ? java.io.InputStream.nullInputStream() : in;
+        }
+
+        String text() throws java.io.IOException
+        {
+            return new String(body.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        }
+
+        @Override
+        public void close() throws java.io.IOException
+        {
+            try {
+                body.close();
+            } finally {
+                connection.disconnect();
+            }
+        }
+    }
+
+    /** One request whose answer is small enough to read whole: a task's submission or status. */
+    private static Reply send(String method, String url, String body) throws java.io.IOException
+    {
+        try (Answer answer = open(method, url, body)) {
+            return new Reply(answer.status, answer.text());
+        }
+    }
+
     /**
      * One HTTP request to a Druid service.
      *
@@ -563,27 +775,42 @@ public class FractalSqlService {
      * answers with an {@code X-Druid-Response-Complete} trailer, which the Java 25 {@code HttpClient} rejects
      * ("CR expected") and {@code HttpURLConnection} reads without trouble, on every Java Druid runs on.
      */
-    private static Reply send(String method, String url, String body) throws java.io.IOException
+    private static Answer open(String method, String url, String body) throws java.io.IOException
     {
-        final java.net.HttpURLConnection c = (java.net.HttpURLConnection) java.net.URI.create(url).toURL().openConnection();
-        try {
-            c.setRequestMethod(method);
-            c.setConnectTimeout(10_000);
-            c.setReadTimeout(0);
-            if (body != null) {
-                c.setDoOutput(true);
-                c.setRequestProperty("Content-Type", "application/json");
-                try (java.io.OutputStream out = c.getOutputStream()) {
-                    out.write(body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        // Redirects are followed here: a coordinator that is not the leader answers with one, and the JDK would drop
+        // the caller's credentials on the way.
+        String target = url;
+        for (int hop = 0; ; hop++) {
+            final java.net.HttpURLConnection c =
+                    (java.net.HttpURLConnection) java.net.URI.create(target).toURL().openConnection();
+            boolean handedOver = false;
+            try {
+                c.setInstanceFollowRedirects(false);
+                c.setRequestMethod(method);
+                c.setConnectTimeout(10_000);
+                c.setReadTimeout(0);
+                FractalSqlAccess.callerHeaders().forEach(c::setRequestProperty);
+                if (body != null) {
+                    c.setDoOutput(true);
+                    c.setRequestProperty("Content-Type", "application/json");
+                    try (java.io.OutputStream out = c.getOutputStream()) {
+                        out.write(body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                }
+                final int status = c.getResponseCode();
+                final String location = c.getHeaderField("Location");
+                if ((status == 302 || status == 307 || status == 308) && location != null && hop < 3) {
+                    target = java.net.URI.create(target).resolve(location).toString();
+                    continue;
+                }
+                final Answer answer = new Answer(c);
+                handedOver = true;
+                return answer;
+            } finally {
+                if (!handedOver) {
+                    c.disconnect();
                 }
             }
-            final int status = c.getResponseCode();
-            try (java.io.InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream()) {
-                return new Reply(status, in == null ? ""
-                        : new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
-            }
-        } finally {
-            c.disconnect();
         }
     }
 
@@ -727,13 +954,46 @@ public class FractalSqlService {
     public List<Map<String, Object>> textRows(
             String datasource, String textColumn, String idColumn) throws Exception
     {
+        return query(textSql(datasource, textColumn, idColumn));
+    }
+
+    /** The same rows, one at a time. */
+    void forEachTextRow(String datasource, String textColumn, String idColumn,
+            FractalSqlReads.Handler<Map<String, Object>> handler) throws Exception
+    {
+        forEachRow(textSql(datasource, textColumn, idColumn), handler);
+    }
+
+    private static String textSql(String datasource, String textColumn, String idColumn)
+    {
         final StringBuilder sql = new StringBuilder("SELECT ");
         if (idColumn != null && !idColumn.isEmpty()) {
             sql.append('"').append(idColumn.replace("\"", "\"\"")).append("\" AS \"id\", ");
         }
         sql.append('"').append(textColumn.replace("\"", "\"\"")).append("\" AS \"text\" FROM \"")
                 .append(datasource.replace("\"", "\"\"")).append('"');
-        return query(sql.toString());
+        return sql.toString();
+    }
+
+    /**
+     * The rows a generated statement answers with, up to {@code agent.max_result_rows}.
+     *
+     * @param truncated set to true when there were more rows than were kept
+     */
+    List<Map<String, Object>> generatedRows(String sql, java.util.concurrent.atomic.AtomicBoolean truncated)
+            throws Exception
+    {
+        final long ceiling = config.operatorLong("agent.max_result_rows");
+        final List<Map<String, Object>> out = new ArrayList<>();
+        forEachRow(sql, row -> {
+            if (ceiling > 0 && out.size() >= ceiling) {
+                truncated.set(true);
+                return FractalSqlReads.Take.STOP;
+            }
+            out.add(row);
+            return FractalSqlReads.Take.KEEP;
+        });
+        return out;
     }
 
     /**
@@ -802,14 +1062,8 @@ public class FractalSqlService {
         if (flat == null || dim <= 0 || flat.length % dim != 0) {
             throw new IllegalArgumentException("could not read the point cloud");
         }
-        NativeLoader.load();
-        final long ctx = Native.newSovereign();
-        try {
-            final double[] out = new double[FractalFn.OUT_SIZE];
-            return Native.callFn(3, flat, flat.length, null, 0, null, 0, dim, 0, 0, out);
-        } finally {
-            Native.free(ctx);
-        }
+        final double[] out = new double[FractalFn.OUT_SIZE];
+        return Core.callFn(3, flat, flat.length, null, 0, null, 0, dim, 0, 0, out);
     }
 
     /**
@@ -854,14 +1108,11 @@ public class FractalSqlService {
             int k,
             String params) throws Exception
     {
-        final long ctx = Native.newSovereign();
-        if (ctx == 0) {
-            throw new IllegalStateException("fractalsql: could not create a core context");
-        }
+        final CoreContext ctx = Core.newSovereign();
         try {
             return searchOn(ctx, corpus, nRows, dim, query, queryDim, k, params);
         } finally {
-            Native.free(ctx);
+            Core.free(ctx);
         }
     }
 
@@ -875,11 +1126,11 @@ public class FractalSqlService {
      * A caller that wants the monitor warmed keeps one context, enables
      * the monitor on it, and reads the measurement from it.
      *
-     * <p>The context must not be shared across threads: a core context
-     * is not thread-safe.
+     * <p>The context belongs to the calling thread: a core context is
+     * not thread-safe.
      */
-    public String searchOn(
-            long ctx,
+    String searchOn(
+            CoreContext ctx,
             double[] corpus,
             int nRows,
             int dim,
@@ -888,16 +1139,13 @@ public class FractalSqlService {
             int k,
             String params) throws Exception
     {
-        if (ctx == 0) {
-            throw new IllegalStateException("fractalsql: could not create a core context");
-        }
         final byte[] paramBytes = params == null || params.isEmpty()
                 ? null
                 : params.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        final byte[] result = Native.searchPtr(
+        final byte[] result = Core.searchPtr(
                 ctx, corpus, nRows, dim, query, queryDim, Math.max(k, 1), paramBytes);
         if (result == null) {
-            final String err = Native.lastError(ctx);
+            final String err = Core.lastError(ctx);
             throw new IllegalStateException(
                     "fractalsql: the search failed: "
                             + (err == null || err.isEmpty() ? "(no detail)" : err));

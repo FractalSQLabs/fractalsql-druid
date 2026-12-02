@@ -50,17 +50,16 @@ public class PrivateHelpersTest {
     private static final Class<?>[] J = {JsonNode.class};
 
     @Test
-    void leadingKeywordInBothClasses() throws Exception
+    void theLeadingKeyword() throws Exception
     {
-        for (Class<?> c : new Class<?>[]{FractalSqlResource.class, FractalSqlAgents3.class}) {
-            assertEquals("select", call(c, "leadingKeyword", S, "  SELECT 1"));
-            assertEquals("with", call(c, "leadingKeyword", S, "\t\r\n((With x AS (SELECT 1)) SELECT 1)"));
-            assertEquals("", call(c, "leadingKeyword", S, (Object) null));
-            assertEquals("", call(c, "leadingKeyword", S, ""));
-            assertEquals("", call(c, "leadingKeyword", S, "   "));
-            assertEquals("", call(c, "leadingKeyword", S, "123 select"));
-            assertEquals("insert", call(c, "leadingKeyword", S, "INSERT"));
-        }
+        final Class<?> c = FractalSqlResource.class;
+        assertEquals("select", call(c, "leadingKeyword", S, "  SELECT 1"));
+        assertEquals("with", call(c, "leadingKeyword", S, "\t\r\n((With x AS (SELECT 1)) SELECT 1)"));
+        assertEquals("", call(c, "leadingKeyword", S, (Object) null));
+        assertEquals("", call(c, "leadingKeyword", S, ""));
+        assertEquals("", call(c, "leadingKeyword", S, "   "));
+        assertEquals("", call(c, "leadingKeyword", S, "123 select"));
+        assertEquals("insert", call(c, "leadingKeyword", S, "INSERT"));
     }
 
     @Test

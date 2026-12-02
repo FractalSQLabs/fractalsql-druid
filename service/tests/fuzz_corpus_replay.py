@@ -5,17 +5,14 @@
 
 usage: fuzz_corpus_replay.py SOCKET KEYFILE CORPUS_DIR
 
-The in-process fuzz harness (tests/fuzz/fuzz_svc_udf.c) calls one function
-per input, in one process. This replays the same corpus through a real
-daemon, one call per input, on a connection that stays open: what it adds
-is the state the daemon keeps BETWEEN calls -- the session registry, the
-configuration overlay, the diversifier's per-session state -- which the
-in-process harness cannot see.
+One call per input, on a connection that stays open, so the state the daemon keeps
+BETWEEN calls is exercised too: the session registry, the configuration overlay and
+the diversifier's per-session state.
 
-The corpus format is the one the harness reads (tests/fuzz/fuzz_svc_udf.c):
-a byte for the name's length, the name, a byte for the argument count, and
-then per argument a byte (bit 0: NULL, bits 1-2: the type), a u32 length and
-the value.
+The corpus format: a byte for the name's length, the name, a byte for the argument
+count, and then per argument a byte (bit 0: NULL, bits 1-2: the type), a u32 length
+and the value. service/tests/workout.py writes such a corpus when
+FSQL_WORKOUT_DUMP_CORPUS names a directory.
 
 A refusal is a refusal: the daemon is supposed to refuse most of these.
 What this checks is that no input leaves the daemon in a state where the

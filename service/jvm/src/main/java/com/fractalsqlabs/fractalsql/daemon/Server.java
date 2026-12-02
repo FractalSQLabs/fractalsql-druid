@@ -14,8 +14,11 @@ import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Arrays;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -23,8 +26,8 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * The FSQ listener: a Unix domain socket, one platform thread per connection.
  *
- * <p>A function call runs on its connection's own thread, as it does in the
- * C daemon, because the native side keeps per-thread state.
+ * <p>A function call runs on its connection's own thread, which is where a
+ * cancel of the call is looked for.
  */
 final class Server {
 
@@ -33,6 +36,8 @@ final class Server {
     private final AtomicLong nextConn = new AtomicLong(1);
     private final AtomicInteger active = new AtomicInteger();
     private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
+    private final Memory memory = new Memory(Runtime.getRuntime().maxMemory());
+    private final CountDownLatch served = new CountDownLatch(1);
     private volatile boolean stopping;
     private ServerSocketChannel listener;
 
@@ -90,46 +95,22 @@ final class Server {
         Log.info("fractalsqld " + Dispatcher.VERSION + " listening on " + first.socketPath
                 + " (max_connections=" + first.maxConnections + ", idle_timeout_secs="
                 + first.idleTimeoutSecs + ", allowed_uids=" + first.allowedUids.size() + ")");
+        Log.info(memory.describe());
         startWatchdog();
         while (!stopping) {
-            final SocketChannel ch;
             try {
-                ch = listener.accept();
+                acceptOne();
             } catch (ClosedChannelException e) {
                 break;
             } catch (IOException e) {
-                if (stopping) {
+                if (stopping || !backOff("accept: ", e)) {
                     break;
                 }
-                Log.warn("accept: " + e.getMessage() + ", backing off");
-                try {
-                    Thread.sleep(100);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
+            } catch (RuntimeException | OutOfMemoryError e) {
+                // A server that stopped accepting would be of no use to anyone: wait, and go on.
+                if (!backOff("cannot serve a connection: ", e)) {
                     break;
                 }
-                continue;
-            }
-            // The limit is read per accept, so a reload applies to the next connection.
-            final int max = config.get().maxConnections;
-            if (active.incrementAndGet() > max) {
-                active.decrementAndGet();
-                Log.warn("connection refused: max_connections reached");
-                closeQuietly(ch);
-                continue;
-            }
-            final Connection c = new Connection(ch, nextConn.getAndIncrement(), config.get(), dispatcher,
-                    connections, active::decrementAndGet);
-            connections.add(c);
-            try {
-                final Thread worker = new Thread(c, "fsq-conn-" + c.id());
-                worker.setDaemon(true);
-                worker.start();
-            } catch (RuntimeException e) {
-                Log.error("cannot start a thread for a connection: " + e.getMessage());
-                connections.remove(c);
-                active.decrementAndGet();
-                closeQuietly(ch);
             }
         }
         Log.info("shutting down: no longer accepting connections");
@@ -137,6 +118,69 @@ final class Server {
             Files.deleteIfExists(Path.of(config.get().socketPath));
         } catch (IOException e) {
             // best effort
+        }
+        served.countDown();
+    }
+
+    /** Stops accepting, and returns once the accept loop has finished. */
+    void stopAndWait()
+    {
+        stop();
+        try {
+            served.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void acceptOne() throws IOException
+    {
+        final SocketChannel ch = listener.accept();
+        Connection c = null;
+        boolean counted = false;
+        boolean started = false;
+        try {
+            // The limit is read per accept, so a reload applies to the next connection.
+            final int max = config.get().maxConnections;
+            counted = true;
+            if (active.incrementAndGet() > max) {
+                Log.warn("connection refused: max_connections reached");
+                return;
+            }
+            c = new Connection(ch, nextConn.getAndIncrement(), config.get(), dispatcher, memory, connections,
+                    active::decrementAndGet);
+            connections.add(c);
+            final Thread worker = new Thread(c, "fsq-conn-" + c.id());
+            worker.setDaemon(true);
+            worker.start();
+            started = true;
+        } finally {
+            if (!started) {
+                if (c != null) {
+                    connections.remove(c);
+                }
+                if (counted) {
+                    active.decrementAndGet();
+                }
+                closeQuietly(ch);
+            }
+        }
+    }
+
+    /** Logs a failure to accept and pauses; false when interrupted. */
+    private static boolean backOff(String what, Throwable why)
+    {
+        try {
+            Log.warn(what + why + ", backing off");
+        } catch (OutOfMemoryError e) {
+            // Nothing can be said without memory.
+        }
+        try {
+            Thread.sleep(100);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 
@@ -162,17 +206,32 @@ final class Server {
                 } catch (InterruptedException e) {
                     return;
                 }
-                final long now = System.nanoTime();
-                for (Connection c : connections) {
-                    if (!c.busy() && now - c.lastActive() > c.idleNanos()) {
-                        Log.info("connection " + c.id() + " idle for " + c.idleSecs() + " s, closing");
-                        c.close();
-                    }
+                try {
+                    closeIdle();
+                } catch (OutOfMemoryError e) {
+                    // Looked at again in a second.
                 }
             }
         }, "fsq-idle-watchdog");
         t.setDaemon(true);
         t.start();
+    }
+
+    private void closeIdle()
+    {
+        final long now = System.nanoTime();
+        for (Connection c : connections) {
+            final long since = c.receivingSince();
+            if (!c.busy() && now - c.lastActive() > c.idleNanos()) {
+                Log.info("connection " + c.id() + " idle for " + c.idleSecs() + " s, closing");
+                c.close();
+            } else if (since != 0 && now - since > RECEIVE_PATIENCE && memory.contended()) {
+                // A large payload that trickles in may not keep others waiting for ever.
+                Log.warn("connection " + c.id() + " is holding memory others wait for and has not sent its "
+                        + "request, closing");
+                c.close();
+            }
+        }
     }
 
     static void closeQuietly(SocketChannel ch)
@@ -184,23 +243,60 @@ final class Server {
         }
     }
 
+    /**
+     * The most bytes one read or write moves. The runtime keeps a native buffer per
+     * thread as large as the largest transfer it has made, so large payloads go in
+     * pieces.
+     */
+    static final int IO_CHUNK = 256 * 1024;
+
+    /** How long a large payload may take to arrive while others wait for its memory. */
+    private static final long RECEIVE_PATIENCE = 60L * 1_000_000_000L;
+
     /** Reads exactly n bytes, or returns false at end of stream. */
-    static boolean readFully(SocketChannel ch, byte[] dst, int off, int n) throws IOException
+    static boolean readFully(SocketChannel ch, byte[] dst, int off, int n, Runnable progress) throws IOException
     {
-        final ByteBuffer b = ByteBuffer.wrap(dst, off, n);
-        while (b.hasRemaining()) {
-            if (ch.read(b) < 0) {
+        final int end = off + n;
+        for (int at = off; at < end;) {
+            final int got = ch.read(ByteBuffer.wrap(dst, at, Math.min(end - at, IO_CHUNK)));
+            if (got < 0) {
                 return false;
             }
+            at += got;
+            progress.run();
         }
         return true;
     }
 
-    static void writeFully(SocketChannel ch, byte[] src) throws IOException
+    /**
+     * Reads a payload of {@code n} bytes, or returns null at end of stream. The
+     * buffer follows what arrives until a quarter is here, and only then takes the
+     * declared size: a length that is only declared, by a peer not yet
+     * authenticated, costs next to nothing.
+     */
+    static byte[] readPayload(SocketChannel ch, int n, Runnable progress) throws IOException
     {
-        final ByteBuffer b = ByteBuffer.wrap(src);
-        while (b.hasRemaining()) {
-            ch.write(b);
+        byte[] b = new byte[Math.min(n, IO_CHUNK)];
+        int have = 0;
+        while (have < n) {
+            if (have == b.length) {
+                b = Arrays.copyOf(b, b.length >= n / 4 ? n : (int) Math.min(n / 4, 2L * b.length));
+            }
+            final int got = ch.read(ByteBuffer.wrap(b, have, Math.min(b.length - have, IO_CHUNK)));
+            if (got < 0) {
+                return null;
+            }
+            have += got;
+            progress.run();
+        }
+        return b;
+    }
+
+    static void writeFully(SocketChannel ch, byte[] src, Runnable progress) throws IOException
+    {
+        for (int at = 0; at < src.length;) {
+            at += ch.write(ByteBuffer.wrap(src, at, Math.min(src.length - at, IO_CHUNK)));
+            progress.run();
         }
     }
 }

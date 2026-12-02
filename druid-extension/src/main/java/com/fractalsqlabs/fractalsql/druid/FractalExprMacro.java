@@ -102,12 +102,15 @@ public abstract class FractalExprMacro implements ExprMacroTable.ExprMacro {
     public Expr apply(List<Expr> args)
     {
         final FractalFn.Spec s = spec();
-        if (args.size() != s.arity()) {
+        final boolean signed = args.size() == s.arity() + 1 && FractalSqlAccess.needOf(s.sqlName()) != null
+                && FractalSqlStamp.looksLike(args.get(s.arity()));
+        if (args.size() != s.arity() && !signed) {
             throw new IllegalArgumentException(
                     "fractalsql: " + s.sqlName() + "() takes " + s.arity()
                             + " arguments, got " + args.size());
         }
-        return create(s, args);
+        final FractalExpr expr = create(s, args);
+        return FractalSqlAccess.needOf(s.sqlName()) == null ? expr : new FractalExprDeferred(expr);
     }
 
     /**

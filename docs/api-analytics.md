@@ -53,7 +53,7 @@ Detects changes in the DFA exponent between a recent window and the baseline.
 **Signature**: `fractal_dimension_drift(series, win) RETURNS TEXT (JSON)`
 **Return**: `{"drift":..,"recent_alpha":..,"baseline_alpha":..}` as a JSON document. `drift` is a **signed** number — `recent_alpha - baseline_alpha` — so positive means the recent window is more complex/irregular than the baseline and negative means it is approaching a more ordered state. The window and series-length minimums are listed under [Known limits](druid-integration.md#5-known-limits).
 
-**Requirement**: `win` of at least 24 samples, and a series of at least `2 * win` samples. Anything smaller returns `{"drift":null,...}`.
+**Requirement**: `win` of at least 24 samples, and a series of at least `win + 24` samples. A smaller one returns `{"drift":null,...}` or an error.
 
 ---
 
@@ -63,8 +63,8 @@ Detects changes in the DFA exponent between a recent window and the baseline.
 **Change-Point Localization**
 DFA's complement: localizes *where* a series' mean and/or variance shifted, instead of only characterizing its overall scaling behavior.
 
-**Signature**: `fractal_change_point_detect(series, window, threshold [, max_points]) RETURNS TEXT (JSON)` — `series` is an `ARRAY` or a CSV/JSON TEXT array; `threshold` defaults to 2.0 pooled-standard-deviation units and `max_points` to 16 (the function is registered at arities 3 and 4, omitted trailing arguments take the documented defaults).
-**Return**: `{"indices":[..]}` — ascending boundary indices, up to `max_points`.
+**Signature**: `fractal_change_point_detect(series, window, threshold) RETURNS TEXT (JSON)`: `series` is an `ARRAY` or a CSV/JSON TEXT array; `threshold` is in pooled-standard-deviation units (2.0 is a usual start). All three arguments are required.
+**Return**: `{"count":N,"indices":[..]}`: ascending boundary indices, up to 16.
 Sliding two-sample test over adjacent windows of `window` samples; flags a boundary when the mean differs by more than `threshold` pooled-standard-deviation units or the variance ratio exceeds `threshold` squared. Requires at least `2 * window` points.
 
 ### `fractal_chunk_text` (REST)
@@ -86,17 +86,17 @@ A paragraph or sentence longer than `chunk_size` is cut like a fixed span, and n
 **Classical Periodogram**
 Power at each positive Fourier frequency. Short series use a direct DFT; longer ones use an FFT (radix-2, or Bluestein's algorithm for other lengths), which agrees with the direct sum to floating-point rounding.
 
-**Signature**: `fractal_periodogram(series [, max_peaks]) RETURNS TEXT (JSON)` — `max_peaks` defaults to 8 (arity 1 or 2).
+**Signature**: `fractal_periodogram(series) RETURNS TEXT (JSON)`.
 
 The series may have at most 1,048,576 samples; a longer one is refused.
-**Return**: `{"freqs":[..],"power":[..]}` — only the `max_peaks` bins with highest power, sorted descending. Each `freqs` entry is cycles per sample in $(0, 0.5]$; `1.0/freq` is samples per cycle. Useful for network-beaconing and retry-loop cadence detection that DFA alone is blind to. Requires at least 4 points.
+**Return**: `{"peak_frequency":..,"peak_power":..,"n_peaks":N,"freqs":[..],"power":[..],"peaks":[{"frequency":..,"power":..},..]}`: the 8 bins with the highest power, sorted descending. Each frequency is in cycles per sample in $(0, 0.5]$; `1.0/frequency` is samples per cycle. Useful for network-beaconing and retry-loop cadence detection that DFA alone is blind to. Requires at least 4 points.
 
 ### `fractal_spectrogram_entropy`
 **Short-Time Spectral Entropy**
 `fractal_periodogram` says which frequencies dominate a whole series; this says *how ordered* the frequency content is, window by window, and so *when* it changes. A window slides over the series; each frame has its mean removed, is tapered with a periodic Hann window, and is transformed by a direct DFT. The Shannon entropy of the frame's normalized power spectrum is divided by $\ln(\text{window}/2)$, so every value lies in $[0, 1]$.
 
-**Signature**: `fractal_spectrogram_entropy(series [, window [, hop [, max_frames]]]) RETURNS TEXT (JSON)` — `series` is an `ARRAY` or a CSV/JSON TEXT array; `window` defaults to 64, `hop` to 32 and `max_frames` to 4096 (registered at arities 1 to 4). A NULL series returns NULL.
-**Return**: a bare JSON array with one entropy value per frame, e.g. `[0.2503,0.2505,...]`. It is a bare array, not an object, so it pipes straight into `fractal_change_point_detect` or `fractal_dimension_dfa`. Frame `f` covers `series[f*hop .. f*hop + window - 1]` (0-based); there are `floor((n - window)/hop) + 1` frames and the first `max_frames` are returned.
+**Signature**: `fractal_spectrogram_entropy(series, window, hop) RETURNS TEXT (JSON)`: `series` is an `ARRAY` or a CSV/JSON TEXT array. All three arguments are required; 64 and 32 are usual values for `window` and `hop`. A NULL series returns NULL.
+**Return**: `{"mean_entropy":..,"n_frames":N,"min_entropy":..,"max_entropy":..,"frames":[..]}`, with one entropy value per frame in `frames`; `fractal_json_text(result, '$.frames')` pipes it into `fractal_change_point_detect` or `fractal_dimension_dfa`. Frame `f` covers `series[f*hop .. f*hop + window - 1]` (0-based); there are `floor((n - window)/hop) + 1` frames, and the first 4096 are returned.
 
 | Value | Meaning |
 |---|---|
@@ -105,12 +105,12 @@ The series may have at most 1,048,576 samples; a longer one is refused.
 
 Calibration: a pure tone reads about 0.2 to 0.3 (the Hann taper spreads it over a few bins), white noise about 0.9, not 1.0 (a noise periodogram is itself randomly distributed). A constant frame has no spectral energy and reports exactly `0.0`, never NaN.
 
-Limits: `window` in $[8, 512]$, `hop >= 1`, `max_frames` in $[1, 4096]$, `n >= window`, all samples finite; anything else is a clean SQL error. Cost is $O(\text{frames} \times \text{window}^2 / 2)$.
+Limits: `window` in $[8, 512]$, `hop >= 1`, `n >= window`, all samples finite; anything else is a clean SQL error. Cost is $O(\text{frames} \times \text{window}^2 / 2)$.
 
 ```sql
 -- where does a signal's spectral order change? boundary indices are FRAME indices
 SELECT fractal_change_point_detect(
-         fractal_spectrogram_entropy(samples, 64, 32), 4, 2.0, 8)
+         fractal_json_text(fractal_spectrogram_entropy(samples, 64, 32), '$.frames'), 4, 2.0)
   FROM rf_capture WHERE capture_id = 7;
 ```
 
@@ -118,14 +118,14 @@ SELECT fractal_change_point_detect(
 **Topological Persistence**
 Topological analysis over a point cloud's Vietoris-Rips filtration, capped at 512 points.
 
-**Signature**: `fractal_tda_persistence_diagram(points, dim, max_dim, max_thresh [, max_h0_bars]) RETURNS TEXT (JSON)` — `points` is a flat `ARRAY` or CSV/JSON TEXT array, `dim` points per row (`points` length must divide evenly); `max_dim` is 0 (birth/death bars only) or 1 (also computes `betti1`); `max_h0_bars` defaults to 64 (arity 4 or 5).
-**Return**: `{"n_h0_bars":N,"h0_bars":[{"birth":..,"death":..},...],"betti1":N|null}`. `h0_bars` is an exact 0-dimensional persistence computation (single-linkage clustering), sorted by death ascending. `betti1` (only computed when `max_dim = 1`) is the underlying graph's cycle rank, **not** full simplicial $H_1$: it over-counts true $H_1$ whenever a filled triangle exists in the data. A full simplicial computation (what Ripser/GUDHI do via boundary-matrix reduction) is out of scope.
+**Signature**: `fractal_tda_persistence_diagram(points, dim, max_dim, max_thresh) RETURNS TEXT (JSON)`: `points` is a flat `ARRAY` or CSV/JSON TEXT array, `dim` points per row (`points` length must divide evenly); `max_dim` is 0 (birth/death bars only) or 1 (also computes `betti1`).
+**Return**: `{"betti1":N|null,"n_bars":N,"bars":[{"birth":..,"death":..},...]}`, up to 64 bars. `bars` is an exact 0-dimensional persistence computation (single-linkage clustering), sorted by death ascending. `betti1` (only computed when `max_dim = 1`) is the underlying graph's cycle rank, **not** full simplicial $H_1$: it over-counts true $H_1$ whenever a filled triangle exists in the data. A full simplicial computation (what Ripser/GUDHI do via boundary-matrix reduction) is out of scope.
 
 ### `fractal_state_fingerprint`
 **SimHash State Fingerprint**
 Random-hyperplane SimHash (Charikar 2002): projects a state vector onto `n_bits` random hyperplanes (deterministic from `seed`) and packs the sign of each projection MSB-first into bytes.
 
-**Signature**: `fractal_state_fingerprint(vec, n_bits [, seed]) RETURNS TEXT (hex)` — `vec` is an `ARRAY` or a CSV/JSON TEXT array; `seed` defaults to 0.0 (arity 2 or 3). Returns the fingerprint as `(n_bits + 7) / 8` bytes, hex-encoded. The sign of each projection is packed MSB-first. The seed selects the random hyperplanes: a different seed means a different (and therefore not comparable) fingerprint.
+**Signature**: `fractal_state_fingerprint(vec, n_bits) RETURNS TEXT (hex)`: `vec` is an `ARRAY` or a CSV/JSON TEXT array. Returns the fingerprint as `(n_bits + 7) / 8` bytes, hex-encoded. The sign of each projection is packed MSB-first. The random hyperplanes come from a fixed seed, so fingerprints from different queries are comparable.
 
 `n_bits` must be between 1 and 33,554,424 (a 4 MiB fingerprint), and `n_bits` times the vector length must not exceed 268,435,456 (about a second of work); a larger value is an error.
 
@@ -135,7 +135,7 @@ Two nearly-identical states collapse to the same or a very low Hamming-distance 
 **Streaming Cycle Detection**
 Brent's algorithm (1980) run over a stream of `fractal_state_fingerprint` outputs, fed through one detector in order.
 
-**Signature**: `fractal_cycle_detect(fingerprints_json, n_bits [, hamming_threshold]) RETURNS TEXT (JSON)` — `fingerprints_json` is a JSON array of hex-encoded fingerprints, each `(n_bits + 7) / 8` bytes decoded (build it with `CONCAT('["', ARRAY_TO_STRING(ARRAY_AGG("fingerprint", 16384), '","'), '"]')`); `hamming_threshold` defaults to 0 (arity 2 or 3).
+**Signature**: `fractal_cycle_detect(fingerprints_json, n_bits, hamming_threshold) RETURNS TEXT (JSON)` — `fingerprints_json` is a JSON array of hex-encoded fingerprints, each `(n_bits + 7) / 8` bytes decoded (build it with `CONCAT('["', ARRAY_TO_STRING(ARRAY_AGG("fingerprint", 16384), '","'), '"]')`); a `hamming_threshold` of 0 asks for an exact repeat.
 **Return**: `{"detected":true,"cycle_len":N,"at_index":I}` (or `{"detected":false}`). `at_index` is the position in the stream where the cycle closed, `cycle_len` its length. Every fingerprint must decode to the same `n_bytes` (the `n_bits` argument sets it). The underlying detector re-arms after a closure, but this single-call convenience stops at the **first** cycle found — a caller watching for a second, independent cycle later in a longer stream re-invokes it on the later segment of the stream.
 
 These two pair into tolerant "have I basically been in this state before" loop detection; the shipped agent engines compose them with a DFA drift check (see [api-agency.md](api-agency.md)).
@@ -184,34 +184,34 @@ The point-cloud functions (`fractal_dimension_boxcount`, `fractal_morphological_
 
 Finds the best $K$ assets in a large universe without brute-force exponential cost.
 
-**Signature**: `fractal_optimize_portfolio(mu, cov, k [, seed [, use_obl [, diffusion_mode]]]) RETURNS TEXT (JSON)` — `mu`/`cov` are flat `ARRAY` or CSV/JSON TEXT arrays (`cov` flattened row-major); omitted trailing arguments take their defaults (the function is registered at several arities).
+**Signature**: `fractal_optimize_portfolio(mu, cov, k) RETURNS TEXT (JSON)`: `mu`/`cov` are flat `ARRAY` or CSV/JSON TEXT arrays (`cov` flattened row-major). `fractal_optimize_portfolio_ex(mu, cov, k, use_obl, diffusion_mode)` is the form with the two search options below, both numbers.
 **Limit**: restarts times the square of the asset count is bounded at 2^27 (a single run counts as one restart), so one run takes up to about 11,000 assets and a 64-restart multimodal run about 1,400. A larger request is refused before any work is done.
 **Return**: `{"sharpe":..,"weights":[..]}`.
 **`use_obl`**: apply Opposition-Based Learning to each SFS trial candidate. Also evaluate its bound-reflected opposite and keep whichever fits better. Off by default; doubles the fitness-eval cost of the affected diffusion step when enabled.
-**`diffusion_mode`**: `'gaussian'` (default, canonical SFS) or `'levy'`: substitutes a heavy-tailed Lévy-flight step (Mantegna's algorithm) for the Gaussian walk, which can help escape local optima on highly multimodal problems at the cost of occasional very large steps.
+**`diffusion_mode`**: `0` (Gaussian, canonical SFS) or `1` (Lévy): `1` substitutes a heavy-tailed Lévy-flight step (Mantegna's algorithm) for the Gaussian walk, which can help escape local optima on highly multimodal problems at the cost of occasional very large steps.
 
 ### `fractal_optimize_subset`
 **Value-weighted k-subset allocation.** Picks at most `k` items from a scored list and weights them to maximise the total value, with a cap on each item's weight: the general form of `fractal_optimize_portfolio`, for budgets, slots and nodes.
 
-**Signature**: `fractal_optimize_subset(item_values, upper_bounds, k [, prev_weights [, turnover_penalty [, seed]]]) RETURNS TEXT (JSON)`; the vectors are arrays or JSON text. At most 255 items. Every `upper_bounds[i]` must be in `[0, 1]` and the `k` largest must add up to at least 1.
+**Signature**: `fractal_optimize_subset(item_values, upper_bounds, k, prev_weights, turnover_penalty, seed) RETURNS TEXT (JSON)`; the vectors are arrays or JSON text, and all six arguments are required (pass `NULL` and `0` for no previous weights and no penalty). At most 255 items. Every `upper_bounds[i]` must be in `[0, 1]` and the `k` largest must add up to at least 1.
 
 `prev_weights` and `turnover_penalty` steer the search away from reallocating (rebalancing). **Return**: `{"score":..,"weights":[..]}`, `score` being the value-weighted total achieved.
 
 ### `fractal_optimize_portfolio_multimodal`
 **Enterprise tier.** Diverse-candidate variant of `fractal_optimize_portfolio`: runs `n_restarts` independent single-best searches and greedy-selects up to `n_restarts` structurally distinct candidates instead of one.
 
-**Signature**: `fractal_optimize_portfolio_multimodal(mu, cov, k [, n_restarts [, overlap_threshold [, quality_frac [, seed [, use_obl [, diffusion_mode]]]]]]) RETURNS TEXT (JSON)`
+**Signature**: `fractal_optimize_portfolio_multimodal(mu, cov, k) RETURNS TEXT (JSON)`, which runs 8 restarts with an overlap threshold of 0.15 and a quality fraction of 0.90; `fractal_optimize_portfolio_multimodal_ex(mu, cov, k, use_obl, diffusion_mode)` adds the two search options.
 **Return**: `{"candidates": [{"sharpe":..,"weights":[..]}, ...], "n_found":N}`.
 **`overlap_threshold`**: max allowed selected-asset overlap (0.0–1.0, Jaccard-style) between any two returned candidates.
 **`quality_frac`**: a candidate must reach at least `quality_frac` × the best Sharpe found to be kept.
-**`use_obl`/`diffusion_mode`**: same knobs as `fractal_optimize_portfolio`, applied uniformly to every restart. Requires an enterprise core build with OBL/Lévy-flight support: errors with a clear "predates support" hint against an older `enterprise_lib` if you pass non-default values (the plain symbol still serves default-args calls against an older core).
+**`use_obl`/`diffusion_mode`**: the same options as `fractal_optimize_portfolio_ex`, applied to every restart. They need an Enterprise library that supports them.
 
 ### `fractal_optimize_portfolio_multimodal_pareto`
 **Enterprise tier.** Pareto-front sibling of `fractal_optimize_portfolio_multimodal`: runs the same `n_restarts` independent searches, but scores each by decomposed **(return, risk)** instead of scalar Sharpe and reduces them to a genuine non-dominated Pareto front (NSGA-II crowding-distance truncation if the front exceeds `max_front`). This is not the sharpe-threshold + asset-overlap selection the sibling above uses. Purely additive: does not change that function's selection semantics.
 
-**Signature**: `fractal_optimize_portfolio_multimodal_pareto(mu, cov, k [, n_restarts [, max_front [, seed [, use_obl [, diffusion_mode]]]]]) RETURNS TEXT (JSON)`
+**Signature**: `fractal_optimize_portfolio_multimodal_pareto(mu, cov, k) RETURNS TEXT (JSON)`, which runs 8 restarts and returns a front of at most 8.
 **Return**: `{"candidates": [{"return":..,"risk":..,"sharpe":..,"weights":[..]}, ...], "n_found":N}`: `sharpe = return/risk` is informational, not the selection criterion.
-**`max_front`**: cap on returned front size, `1 <= max_front <= n_restarts`.
+The front is never larger than the number of restarts.
 
 ## Named Feature Store
 

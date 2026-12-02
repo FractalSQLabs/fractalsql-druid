@@ -6,6 +6,8 @@
 usage: security.py SOCKET KEYFILE
 The daemon must be started with max_connections = 3 and idle_timeout_secs = 2.
 """
+import hashlib
+import hmac
 import socket
 import struct
 import sys
@@ -81,6 +83,22 @@ idle.request(fc.OP_PING)
 time.sleep(4.5)
 check("an idle connection is closed", closed_after(lambda: idle.request(fc.OP_PING)))
 idle.close()
+
+# a request that takes longer than the idle timeout to arrive, in pieces each sooner than it, is served: bytes arriving are
+# not idleness
+slow = fc.Client(sock, key, timeout=10)
+body = bytes(60000)
+hdr = b"FSQ1" + struct.pack("<HHIIQII", 2, fc.OP_PING, 0, 1, 0, 32, len(body))
+frame = hdr + hmac.new(key, hdr + body, hashlib.sha256).digest() + body
+try:
+    for at in range(0, len(frame), 12000):
+        slow.sock.sendall(frame[at:at + 12000])
+        time.sleep(0.9)
+    answered = slow._recv(32)[:4] == b"FSQ1"
+except (ConnectionError, OSError, socket.timeout):
+    answered = False
+check("a slowly arriving request is not cut off as idle", answered)
+slow.close()
 
 # a call in progress is not killed by the idle timeout, and the daemon is still up after all of it
 c = fc.Client(sock, key)

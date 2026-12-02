@@ -11,11 +11,12 @@ This module builds the JAR that a Druid node loads through
 
 - the extension classes — a `DruidModule` plus the Calcite bridge that
   registers the `fractal_*` SQL surface;
-- a **JNI shim** (`src/main/native/fractalsql_jni.c`) linked against the
-  vendored FractalSQL core in `../include/<os>-<arch>/`.
+- the **FractalSQL core**, in Java, taken from
+  `../include/common/libfractalsql-community-sovereign-java.jar` and packed
+  into the same JAR.
 
-The core in `../include/` is a **core library**: it is linked, never edited
-and never rebuilt here.
+There is no native code in the module. The jar in `../include/common/` is
+shipped as delivered: it is never edited and never rebuilt here.
 
 ---
 
@@ -71,10 +72,10 @@ column is a Druid `ARRAY` column.
 ### The function surface
 
 `FractalFn.java` is the registry: for every function it fixes the SQL
-name, the shape of the arguments, where each argument lands in the native
+name, the shape of the arguments, where each argument lands in the engine
 call, and what the function returns. The Calcite binding and the native
 expression macro are generated from it by
-`tools/generate-fn-bindings.py`, and the JNI dispatcher switches on the
+`tools/generate-fn-bindings.py`, and the dispatcher in `Core.java` switches on the
 same ids — so the three cannot drift.
 
 | Tier | Functions |
@@ -93,28 +94,11 @@ calls rather than SQL functions, and why, is in `../docs/druid-integration.md`.
 Requires JDK 17 or newer (the jar is Java 17 bytecode; Druid 37 runs on Java 17, Druid 38 on 21 and 25) and Maven 3.9+.
 
 ```bash
-# The Java classes
 mvn -f druid-extension/pom.xml package
-
-# The JNI shim for the host platform: linux-x86_64, linux-aarch64, darwin-x86_64 or darwin-arm64
-src/main/native/build-native-linux.sh linux-x86_64
 ```
 
-The shim is staged in `src/main/native-resources/native/<os>-<arch>/` and
-packaged into the JAR. That directory is deliberately **not** under
-`target/`: `mvn clean` wipes `target/`, and a clean would take the
-per-platform payloads with it.
-
-The JAR lands at `druid-extension/target/fractalsql-druid-<version>.jar`.
-
-### One JAR for every platform
-
-A release JAR carries all four payloads, one per platform, and
-`NativeLoader` picks the one that matches the running JVM. Each payload is
-built natively on its own platform (the release workflow builds them on
-Linux x86-64, Linux ARM64, and macOS Intel and Apple Silicon runners) and the
-JAR is assembled from the four. A JAR built on one machine has only that
-machine's payload.
+The JAR lands at `druid-extension/target/fractalsql-druid-<version>.jar`. It is
+plain Java, so a JAR built on any machine runs on every platform Druid supports.
 
 ---
 
@@ -151,9 +135,9 @@ container has open truncates it mid-read and every service dies with
 
 The suite covers:
 
-- **Builds:** the extension (Java 17 bytecode), the JNI shim against the vendored core, the packaged JAR with its native payload, the `fractalsqld` daemon (C and JVM) and the MCP server.
-- **The extension:** unit tests for the JNI bridge, the aggregator factory's broker-to-historical JSON round trip, and the agreement between the function registry, the macros and the SQL bindings.
-- **The daemons:** protocol conformance, configuration and security refusals, the reasoning contexts, the enterprise ledger, and behaviour under bad input and allocation failure.
+- **Builds:** the extension (Java 17 bytecode), the packaged JAR with the core's classes and no native code, the `fractalsqld` daemon and the MCP server.
+- **The extension:** unit tests for the calls into the core, including refusals and many threads at once, the aggregator factory's broker-to-historical JSON round trip, and the agreement between the function registry, the macros and the SQL bindings.
+- **The daemon:** protocol conformance and reference answers, configuration and security refusals, the reasoning contexts, the enterprise ledger, and behaviour under bad input and too little memory.
 - **The MCP server:** schema and safety locks, protocol conformance, and every tool family.
 - **Against a live Druid stack (needs Docker):** the SQL functions, the service endpoints, the demo runner, and a daemon outage with Druid still answering.
 
@@ -186,14 +170,9 @@ druid-extension/
     ReasoningBridge.java              reasoning and embedding calls, through the daemon
     FractalSearchSqlAggregator.java   the Calcite aggregate
     FractalSearchAggregatorFactory.java the native Druid aggregator
-    Native.java                       the JNI surface
-    NativeLoader.java                 finds and loads the shim
+    Core.java                         the calls into the FractalSQL core
     VectorText.java                   vector text parsing
     fn/                               the generated per-function bindings
-  src/main/native/
-    fractalsql_jni.c                  the JNI shim
-    build-native-linux.sh             cc build for Linux and macOS
   src/main/resources/META-INF/services/
     org.apache.druid.initialization.DruidModule   the SPI file
-  src/main/native-resources/native/    staged payloads (build output)
 ```

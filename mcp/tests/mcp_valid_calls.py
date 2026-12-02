@@ -9,8 +9,8 @@ mcp_mutate.py calls every tool with its arguments all present and then changes o
 the bad shapes are covered. What it does not do is call a tool with a VALID, different argument set: the optional
 arguments left out together, a boolean true and false, a mode string of each kind, an option object with and
 without the key a route renames, a trim length that is shorter than the answer. Each of those is a branch in
-the adapters (agency.cpp, analytics.cpp, discovery.cpp, vectors.cpp) and in db.h's mapping of a call to a Druid
-SQL function or an extension endpoint. This table makes those calls against the stand-in Druid, each several times
+the handlers (Handlers.java, Vectors.java) and in the mapping of a call to a Druid
+SQL function or an extension endpoint (Db.java). This table makes those calls against the stand-in Druid, each several times
 over because the stand-in rotates the shape of its answers (numbers, text, a vector, a hex fingerprint, null,
 nested values), so every way a result is turned into JSON is reached.
 

@@ -14,7 +14,7 @@ FractalSQL ships in two editions, each unlocking more of the four capability tie
 
 | Tier | Focus | Key Capabilities | Build / Requirement |
 | --- | --- | --- | --- |
-| **Community** | Discovery, Cognition, Agency | SFS Core, Sniper Search, Scout Discovery, In-DB Reasoning and Embeddings (through `fractalsqld`), 15 of the 16 Agents, the vectorizer | The extension JAR, statically linked against the community core (`libfractalsql-community-sovereign-c.a`); everything most installs need |
+| **Community** | Discovery, Cognition, Agency | SFS Core, Sniper Search, Scout Discovery, In-DB Reasoning and Embeddings (through `fractalsqld`), 15 of the 16 Agents, the vectorizer | The extension JAR, with the community engine (`libfractalsql-community-sovereign-java.jar`) packed in; everything most installs need |
 | **Enterprise** | Governance | Tamper-evident decision ledger (hash chain), audit trail, detached-signature verification | Community install + the licensed enterprise library, loaded by `fractalsqld` from its `enterprise_lib` setting. See [Enterprise Tier](enterprise.md) |
 
 ---
@@ -28,18 +28,18 @@ search over your stored rows, like an index lookup in standard HNSW or IVFFlat, 
 distances and a recall you can measure.
 
 ### Indexed Search (`fractal_search`, `fractal_index_*`)
-`fractal_index_create(datasource, column)` builds an index over a datasource's vector column (the cells are written into a companion datasource, because Druid has no DDL and no DML; the index needs a stable id column, `id_col`), and `fractal_search(datasource, column, query, k)` returns the `k` nearest rows to a query vector. With an index the search reads a few cells instead of every row, and it re-scores every candidate against the vector the index carries, so the distances are exact to FP16 precision — not FP32: the index only chooses which rows to look at, it does not approximate the answer. Without an index the same call scans the datasource and returns the same distances, only slower. The search reports the rows it read (`rows_scanned`), far below the datasource's row count, and it does **not** apply the Diversify repulsion layer. The nearest-row agents can search through an index too, off by default — see [Agency](api-agency.md). Building, refreshing and checking an index, and the search options, are in [Discovery](api-discovery.md#fractal_search-the-indexed-search).
+`fractal_index_create(datasource, column, options)` builds an index over a datasource's vector column (the cells are written into a companion datasource, because Druid has no DDL and no DML; the index needs a stable id column, `id_col`), and `fractal_search(datasource, column, query, k, options)` returns the `k` nearest rows to a query vector. With an index the search reads a few cells instead of every row, and it re-scores every candidate against the vector the index carries, so the distances are exact to FP16 precision — not FP32: the index only chooses which rows to look at, it does not approximate the answer. Without an index the same call scans the datasource and returns the same distances, only slower. The search reports the rows it read (`rows_scanned`), far below the datasource's row count, and it does **not** apply the Diversify repulsion layer. The nearest-row agents can search through an index too, off by default — see [Agency](api-agency.md). Building, refreshing and checking an index, and the search options, are in [Discovery](api-discovery.md#fractal_search-the-indexed-search).
 
 
 
 ### Sniper Search (`fractal_sfs_converge`)
-Pure SFS convergence to the single best point minimizing cosine distance to a query over a unit box. It is a "precision" tool for finding the absolute global minimum, and reads no table: `fractal_sfs_converge('query-as-CSV')`.
+Pure SFS convergence to the single best point minimizing cosine distance to a query over a unit box. It is a "precision" tool for finding the absolute global minimum, and reads no table: `fractal_sfs_converge('query-as-CSV', iterations, population_size, diffusion_factor)`.
 
 ### Per-row distance (`fractal_search_distance`)
 Druid's per-row form of the convergence: `fractal_search_distance(vector_column, 'query-as-CSV')` scores each row in an `ORDER BY ... LIMIT k`. It is not the Sniper; it is the aggregate that scores stored vectors.
 
 ### Scout Discovery (`fractal_search_explore`)
-Scans a stored corpus and returns a diverse population of results: an SFS population search blended with **Maximal Marginal Relevance (MMR)** re-ranking, so the results cover the data's distinct basins of attraction instead of the "mode collapse" common in top-K search. An aggregate here — `SELECT fractal_search_explore(emb, 'query') FROM corpus` — folding the population into one JSON result (rather than returning one row per matched vector, as a set-returning function would).
+Scans a stored corpus and returns a diverse population of results: an SFS population search blended with **Maximal Marginal Relevance (MMR)** re-ranking, so the results cover the data's distinct basins of attraction instead of the "mode collapse" common in top-K search. An aggregate here — `SELECT fractal_search_explore(emb, 'query', '') FROM corpus` — folding the population into one JSON result (rather than returning one row per matched vector, as a set-returning function would).
 
 ### Table-Backed Telemetry (`fractal_search_telemetry`)
 A deterministic primitive that returns the $K$ nearest real table rows to a query. This is the ground-truth layer used by all higher-order agentic functions.
@@ -48,7 +48,7 @@ A deterministic primitive that returns the $K$ nearest real table rows to a quer
 
 ## 🧠 Tier 2: Cognition
 
-The Cognition tier adds a reasoning bridge to the SFS core, allowing it to call LLMs and embedding models via a pluggable C provider interface. This enables reasoning to happen *beside* the data.
+The Cognition tier adds a reasoning bridge to the SFS core, allowing it to call LLMs and embedding models via a pluggable provider interface. This enables reasoning to happen *beside* the data.
 
 ### Reasoning Beside Your Data (`fractal_reason`)
 Dispatches a query and a context payload to a configured LLM provider. Because it is a SQL function, you can feed it the results of a Scout search or a SQL query in one statement. The call goes to `fractalsqld`, which holds the provider connection.
@@ -165,9 +165,9 @@ A vector is stored either as an `ARRAY` column of numbers or as CSV/JSON text in
 (Detailed argument tables, defaults, and ranges are available in the **[Detailed API Reference](api-discovery.md)**.)
 
 **Discovery**
-- `fractal_sfs_converge(query, ...)`: Sniper Mode convergence. $\rightarrow$ **[api-discovery.md](api-discovery.md)**
+- `fractal_sfs_converge(query, iterations, population_size, diffusion_factor)`: Sniper Mode convergence. $\rightarrow$ **[api-discovery.md](api-discovery.md)**
 - `fractal_search_distance(vector, query)`: per-row distance (Druid aggregate form of the convergence). $\rightarrow$ **[api-discovery.md](api-discovery.md)**
-- `fractal_search_explore(emb, query, params?)`: Scout Mode diverse exploration (aggregate). $\rightarrow$ **[api-discovery.md](api-discovery.md)**
+- `fractal_search_explore(emb, query, params)`: Scout Mode diverse exploration (aggregate). $\rightarrow$ **[api-discovery.md](api-discovery.md)**
 - `fractal_search_telemetry(table, col, query, k)`: Ground-truth row retrieval. $\rightarrow$ **[api-discovery.md](api-discovery.md)**
 
 **Cognition**
@@ -186,11 +186,11 @@ A vector is stored either as an `ARRAY` column of numbers or as CSV/JSON text in
 - `fractal_dimension_dfa(series)`: DFA scaling exponent. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
 - `fractal_dimension_boxcount(points, dim)`: Box-counting dimension. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
 - `fractal_dimension_drift(series, win)`: Regime change detection. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
-- `fractal_change_point_detect(series, win, ...)`: Change-point localization. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
-- `fractal_periodogram(series, max_peaks?)`: Exact power spectrum. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
-- `fractal_spectrogram_entropy(series, window?, hop?, max_frames?)`: Short-time spectral entropy per frame. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
-- `fractal_tda_persistence_diagram(points, dim, ...)`: Point-cloud persistence. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
-- `fractal_state_fingerprint(v, ...)` / `fractal_cycle_detect(fingerprints, ...)`: SimHash + Brent cycle detection. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
+- `fractal_change_point_detect(series, window, threshold)`: Change-point localization. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
+- `fractal_periodogram(series)`: Exact power spectrum. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
+- `fractal_spectrogram_entropy(series, window, hop)`: Short-time spectral entropy per frame. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
+- `fractal_tda_persistence_diagram(points, dim, max_dim, max_thresh)`: Point-cloud persistence. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
+- `fractal_state_fingerprint(vec, n_bits)` / `fractal_cycle_detect(fingerprints, n_bits, hamming_threshold)`: SimHash + Brent cycle detection. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
 - `fractal_vector_lp_distance(a, b, p)` / `fractal_vector_quantize_int8(v)` / `_binary(v)`: Vector math and quantization. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
 - `fractal_optimize_portfolio(...)`: Cardinality-constrained optimization. $\rightarrow$ **[api-analytics.md](api-analytics.md)**
 - `fractal_vascular_network(...)`: Vessel tortuosity/density. $\rightarrow$ **[api-analytics.md](api-analytics.md)**

@@ -128,7 +128,7 @@ The four steps, over the real surface (the calls are made from your code; the
 
 ```
 -- 1. RETRIEVE: Scout-search the incident corpus
-SELECT fractal_search_explore(note_vec, '0.5,0.5,0.5')
+SELECT fractal_search_explore(note_vec, '0.5,0.5,0.5', '')
   FROM incident_notes WHERE incident_id = 42;
 
 -- 2. ACT (fallback): NL->SQL over the metrics tables
@@ -165,10 +165,10 @@ SELECT fractal_reason('...', '<the retrieved rows, as text>');
 `auto_execute` set) generates and executes arbitrary SQL. Treat it the way
 you'd treat any NL→SQL surface:
 
-- **Run it under a least-privilege identity.** Give the identity that reaches
-  the agent only the datasources you want it to reach, and use
-  Druid's own authorization to reject anything
-  beyond that.
+- **Limit who can call it.** The statement it runs does not carry the caller's
+  Druid permissions (see
+  [Security on a cluster with authentication](druid-integration.md#26-security-on-a-cluster-with-authentication)),
+  so let only trusted callers reach the agent.
 - **Restrict the allowed statements.** The `t2s_allowed_statements`
   config key in `fractalsqld.conf` gates which statement classes the agent may emit; tighten it to
   the set your workload needs (e.g. `select` only for a read-only analyst):

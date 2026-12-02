@@ -23,11 +23,6 @@ The Discovery tier provides high-precision and diverse retrieval mechanisms. Unl
 
 The aggregate form of the convergence: for each stored vector it converges toward the query over the unit box $[-1, 1]^d$ and returns the cosine distance, so it scores rows in an `ORDER BY ... LIMIT k`. It is **not** the Sniper: the Sniper is [`fractal_sfs_converge`](#fractal_sfs_converge), the table-free convergence function that is the same on every FractalSQL host. This per-row form exists on Druid because a Calcite operator cannot carry two operators with one name.
 
-> **Renamed.** This aggregate was called `fractal_search` until the
-> indexed search took that name. `fractal_search` is now the **indexed
-> search** (below); there is no alias. A Calcite operator cannot carry two
-> operators with one name, so the aggregate moved to `fractal_search_distance`.
-
 ### Signature
 ```sql
 fractal_search_distance(
@@ -42,7 +37,7 @@ fractal_search_distance(
 | `vector` | ARRAY / TEXT | (Required) | — | The stored vector to score. |
 | `query` | ARRAY / TEXT | (Required) | — | The target vector to converge toward. |
 
-*Druid difference:* the `iterations` / `population_size` / `diffusion_factor` tuning arguments are fixed at their SFS defaults here (`fractal_search_distance` is a per-row scalar run once per distinct query per scan). Use `fractal_sfs_converge_debug(query, ...)` when you need the tunable form.
+*Druid difference:* the `iterations` / `population_size` / `diffusion_factor` tuning arguments are fixed at their SFS defaults here (`fractal_search_distance` is a per-row scalar run once per distinct query per scan). Use `fractal_sfs_converge_debug(query, iterations, population_size, diffusion_factor)` when you need the tunable form.
 
 `iterations` x `population_size` x `diffusion_factor` x the vector length must not exceed 2,147,483,648 (about a minute of work) in one call; each limit is checked on its own and then their product, and a larger search is refused.
 
@@ -67,14 +62,14 @@ fractal_search(
     table     TEXT,      -- the datasource the index covers
     column    TEXT,      -- its vector column
     query     ARRAY-or-TEXT,
-    k         INTEGER DEFAULT 10,
-    options   TEXT DEFAULT ''   -- JSON object; '' means the defaults
+    k         INTEGER,           -- how many rows; 10 is usual
+    options   TEXT               -- JSON object; '' means the defaults
 ) RETURNS TEXT (JSON)
 ```
 
-> **Druid difference (arity).** A Calcite operator has a fixed arity, so the
-> trailing `options` argument cannot be omitted here: pass `''` for the
-> defaults. The other hosts take it optionally.
+> **Druid difference (arity).** A Calcite operator has a fixed arity, so every
+> argument of a SQL function is given: pass `''` for the default options. The
+> other hosts take trailing arguments optionally.
 
 > **Druid difference (where it runs).** The index's operations read a
 > datasource and (for a build) write one, and a Druid SQL function cannot
@@ -126,16 +121,16 @@ and says so (`indexed_rows` absent, and the fallback is reported).
 
 ### Signatures
 ```sql
-fractal_index_create(table TEXT, column TEXT, options TEXT DEFAULT '') RETURNS TEXT (JSON)
-fractal_index_rebuild(name TEXT, options TEXT DEFAULT '')              RETURNS TEXT (JSON)
-fractal_index_refresh(name TEXT)                                       RETURNS TEXT (JSON)
-fractal_index_ensure(table TEXT, column TEXT, options TEXT DEFAULT '') RETURNS TEXT (JSON)
-fractal_index_drop(name TEXT)                                          RETURNS TEXT (JSON)
-fractal_index_info(name TEXT)                                          RETURNS TEXT (JSON)
-fractal_index_list()                                                   RETURNS TEXT (JSON)
+fractal_index_create(table TEXT, column TEXT, options TEXT)  RETURNS TEXT (JSON)
+fractal_index_rebuild(name TEXT, options TEXT)               RETURNS TEXT (JSON)
+fractal_index_drop(name TEXT)                                RETURNS TEXT (JSON)
+fractal_index_info(name TEXT)                                RETURNS TEXT (JSON)
 fractal_index_candidates(table TEXT, column TEXT, query ARRAY-or-TEXT,
-                         options TEXT DEFAULT '')                      RETURNS TEXT (JSON)
+                         options TEXT)                       RETURNS TEXT (JSON)
 ```
+
+Every argument is given; `''` means the default options. Refreshing, ensuring and listing indexes are not SQL
+functions on Druid: use the `refresh`, `ensure` and `list` actions of `POST /fractalsql/index`.
 
 ### `fractal_index_create` options
 | Key | Type | Default | Description |
@@ -210,26 +205,14 @@ The candidate row ids for Scout: the nearest cells in full, plus
 `per_cell` representatives from every other cell, plus the rows newer than
 the index.
 
-### The core must carry the IVF maths
-The IVF maths lives in the shared core library. When the core in use does
-not carry it, every index operation fails with one agreed message:
-
-```
-fractalsql: this build of fractalsql-core does not carry the IVF index (rebuild the core and refresh include/<platform>)
-```
-
-The SQL surface is the same on every platform: the functions are always
-registered, and they report this when the core cannot serve them.
-
 ---
 
 ## The precision contract
 Every SQL-visible distance, norm and dot product in this host accumulates
 in **double**, in a fixed sequential order, with no fused multiply-add and
-no vectorised reduction, and is returned as a double. There is exactly ONE
-cosine implementation in the repository
-(`service/adapter/src/fsql_precision.h`), so every SQL-visible cosine
-agrees to the last bit -- and agrees with the other FractalSQL hosts.
+no vectorised reduction, and is returned as a double. Every SQL-visible
+cosine uses that same arithmetic, so they agree to the last bit -- and agree
+with the other FractalSQL hosts.
 The canonical vector text round-trips bit-identically for float32, and
 ties break on the row id.
 
@@ -244,11 +227,13 @@ The table-free **convergence** function: it runs the Stochastic Fractal Search t
 ```sql
 fractal_sfs_converge(
     query            ARRAY-or-TEXT,
-    iterations       INTEGER DEFAULT 30,
-    population_size  INTEGER DEFAULT 50,
-    diffusion_factor INTEGER DEFAULT 2
-) RETURNS TEXT (JSON)   -- 1 to 4 args
+    iterations       INTEGER,   -- NULL: 30
+    population_size  INTEGER,   -- NULL: 50
+    diffusion_factor INTEGER    -- NULL: 2
+) RETURNS TEXT (JSON)
 ```
+
+All four arguments are given; `NULL` takes the default.
 
 ### Return Value
 Returns a JSON document (TEXT) with the following keys:
@@ -264,21 +249,17 @@ Returns a JSON document (TEXT) with the following keys:
 
 The table-free **convergence** function with a detailed trace of the process, with the full tuning arguments intact.
 
-> **Renamed.** This was called `fractal_search_debug`; the table-free
-> convergence function was renamed because it runs SFS toward a direction and is
-> **not** a retrieval function: `fractal_search` -> `fractal_sfs_converge` and
-> `fractal_search_debug` -> `fractal_sfs_converge_debug`. There is no alias: the
-> old name is refused with a message that names the new one.
-
 ### Signature
 ```sql
 fractal_sfs_converge_debug(
     query            ARRAY-or-TEXT,
-    iterations       INTEGER DEFAULT 30,
-    population_size  INTEGER DEFAULT 50,
-    diffusion_factor INTEGER DEFAULT 2
-) RETURNS TEXT (JSON)   -- 1 to 4 args
+    iterations       INTEGER,   -- NULL: 30
+    population_size  INTEGER,   -- NULL: 50
+    diffusion_factor INTEGER    -- NULL: 2
+) RETURNS TEXT (JSON)
 ```
+
+All four arguments are given; `NULL` takes the default.
 
 ### Return Value
 Returns a JSON document (TEXT) with the following keys:
@@ -297,14 +278,14 @@ Returns a JSON document (TEXT) with the following keys:
 
 Scans a stored corpus and returns a diverse population of results. It uses a brute-force relevance scan followed by **Maximal Marginal Relevance (MMR)** to prevent "mode collapse."
 
-*Druid difference:* `fractal_search_explore` is an **aggregate** here, not a set-returning function: you scan your own column and the aggregate folds the whole Scout population into one JSON result. (The same search over a whole datasource is also available as the service operation `POST /fractalsql/search/explore`.)
+*Druid difference:* `fractal_search_explore` is an **aggregate** here, not a set-returning function: you scan your own column and the aggregate folds the whole Scout population into one JSON result. (The same search over a whole datasource is also available as the service operation `POST /fractalsql/search/explore`, whose `iterations`, `population_size` and `diffusion_factor` are held to the operator's [search budget](druid-integration.md#23-corpus-searches).)
 
 ### Signature
 ```sql
 fractal_search_explore(
     emb     ARRAY-or-TEXT,      -- aggregate over your embedding column
     query   ARRAY-or-TEXT,
-    params  TEXT DEFAULT NULL   -- JSON object of tuning parameters
+    params  TEXT                -- JSON object of tuning parameters; '' for the defaults
 ) RETURNS TEXT (JSON)           -- aggregate; one row, JSON with the final SFS population
 ```
 
@@ -464,17 +445,19 @@ differentiator over plain top-K or MMR: neither of which is stateful across
 searches.
 
 The layer is **off by default** (bit-for-bit identical to v1.0 behavior); it
-must be enabled per session, and it is session-scoped. Shadows do not persist
-across sessions.
+must be enabled before it has any effect. There is one repulsion state per Druid
+process, shared by every query that runs there, and its shadows last until the
+process restarts.
 
 ### `fractal_diversify_enable()` / `fractal_diversify_disable()`
-Turn the Diversify/Repulsion layer on or off for the current session.
+Turn the Diversify/Repulsion layer on or off in the Druid process that runs the call.
 Both return SQL `NULL` (the uniform "mutator succeeded" shape).
 
 ### `fractal_diversify_set_params(params_json)`
 Tunes the repulsion layer. It takes one **JSON object**; every field is
-optional: supplying only some keys keeps the core's current value for the
-rest, so you only override the fields you name.
+optional. Name every field you care about: leaving out `window_n`,
+`stall_threshold`, `max_shadows_considered` or `tail_buffer_cap` resets it to
+5, 0.15, 64 or 256.
 
 ```sql
 fractal_diversify_set_params(params_json TEXT)
@@ -495,8 +478,7 @@ Takes effect on the next `fractal_search_distance` call.
 Returns the current **D_q** (diversity quotient) from the last search on this
 session's context. Low values indicate the search population has collapsed
 toward a single basin. Druid SQL has no NaN, so "no search has run yet or
-Diversify is disabled" comes back as SQL `NULL` (the same reading is also
-exposed under the core name `fractal_diversify_current_dq()`).
+Diversify is disabled" comes back as SQL `NULL`.
 
 ### `fractal_explain_result()` → TEXT (JSON)
 Session-level Diversify diagnostics: `{"dq":..,"diversify_enabled":..,"overhead_p99_us":..}`.
@@ -507,7 +489,11 @@ shadow attribution at that granularity.
 ### `fractal_feedback_report(result_handle, kind, dwell_ms)` → SQL `NULL`
 Reports engagement on a prior search result, feeding the shadow store when
 Diversify is enabled (inert otherwise). The 2-arg (no dwell) form is also
-registered.
+registered. The extension keeps the latest 10,000 reports on each node; an older
+one is dropped as a new one arrives. The same number of results set aside by
+`fractal_isolate_background` is remembered. To report on every row of a table on
+a cluster with authorization, use
+[`/fractalsql/call` with a query](druid-integration.md#calling-a-closed-function).
 
 | Argument | Type | Description |
 | --- | --- | --- |
@@ -524,9 +510,9 @@ in `demo/demo-vertical-recommendation-search.sql`):
 
 ```sql
 SELECT fractal_diversify_enable();           -- 1. turn on the repulsion layer
-SELECT fractal_search_explore(emb, '0.5,0.5,0.5');  -- 2. first (diverse) search
-SELECT fractal_feedback_report(0, 'negative'); -- 3. reject the top result
-SELECT fractal_search_explore(emb, '0.5,0.5,0.5');  -- 4. re-search the SAME query
+SELECT fractal_search_explore(emb, '0.5,0.5,0.5', '');  -- 2. first (diverse) search
+SELECT fractal_feedback_report(0, 'negative', 0); -- 3. reject the top result
+SELECT fractal_search_explore(emb, '0.5,0.5,0.5', '');  -- 4. re-search the SAME query
 -- 5. confirm the rejected row's neighborhood is now avoided
 SELECT fractal_explain_result();             -- -> {"dq":..,"diversify_enabled":..,...}
 SELECT fractal_diversify_disable();          -- 6. turn it off when done

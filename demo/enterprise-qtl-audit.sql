@@ -68,7 +68,9 @@ SELECT fractal_edition(), fractal_version();
 -- never be in the chain.
 --
 -- Start from a clean ledger.
-SELECT fractal_ledger_reset_hard() AS "dropped";
+-- Resetting and compacting the ledger cannot be undone, so on a cluster with
+-- authorization no SQL statement may do it: the endpoint checks who is asking.
+-- @call ledger {"action": "reset_hard"};
 
 -- Enable the diversify/repulsion path, so the documented precondition
 -- for engagement recording is met.
@@ -101,10 +103,10 @@ SELECT fractal_audit_unpack('') AS "audit_log";
 SELECT fractal_ledger_load() AS "loaded";
 
 -- Phase D: compact -- re-pack the chain.
-SELECT fractal_ledger_compact() AS "records";
+-- @call ledger {"action": "compact"};
 
 -- Phase E: reset_soft -- the Shadow goes, the Truth stays.
-SELECT fractal_ledger_reset_soft() AS "dropped";
+-- @call ledger {"action": "reset_soft"};
 SELECT fractal_ledger_truth_count() AS "truth_count",
        fractal_ledger_shadow_count() AS "shadow_count";
 
@@ -113,7 +115,7 @@ SELECT fractal_ledger_truth_count() AS "truth_count",
 SELECT fractal_ledger_verify() AS "verified";
 
 -- Phase F: reset_hard -- both go.
-SELECT fractal_ledger_reset_hard() AS "dropped";
+-- @call ledger {"action": "reset_hard"};
 SELECT fractal_ledger_truth_count() AS "truth_count",
        fractal_ledger_shadow_count() AS "shadow_count";
 

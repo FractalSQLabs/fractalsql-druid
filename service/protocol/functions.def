@@ -1,22 +1,21 @@
 /* SPDX-License-Identifier: MIT */
 /* SPDX-FileCopyrightText: 2026 Daniel Gardiner d/b/a FractalSQLabs
  *
- * Function registry for FSQ protocol v2. X(sql, kind, cls) per row. kind:
- * STR (STRING result), INT (INTEGER result), REAL (REAL result). sql is the
- * bare C identifier that CREATE FUNCTION ... SONAME 'fractalsql.so' names,
- * and the name a client sends in UDF_INIT and UDF_CALL (see SPEC.md). There
- * is no numeric opcode per function. The shim and the daemon both get this
- * table through scripts/gen_udf.py, so there is one source.
+ * Function registry for FSQ protocol v2. X(name, kind, cls) per row. kind:
+ * STR (STRING result), INT (INTEGER result), REAL (REAL result). name is what a
+ * client sends in UDF_INIT and UDF_CALL (see SPEC.md). There is no numeric
+ * opcode per function. The daemon's table and the CLI's are generated from this
+ * file by scripts/gen_udf.py, so there is one source.
  *
  * cls classifies what a re-execution after a dropped-mid-flight call costs
- * (see SPEC.md's retry section). The daemon ignores it; the shim table
- * carries it:
+ * (see SPEC.md's retry section). The daemon ignores it; a client uses it
+ * to decide what it may resend:
  *   r -- pure: no side effects, deterministic; safe to transport-retry with
  *        a fresh request (vector, dimensions, search inputs, portfolio
  *        math, topology geometry, and the read-only ledger/audit probes).
  *   s -- stateful: mutates daemon state (diversify params, sessions,
  *        feedback, the ledger, the audit log); NOT retried with a fresh
- *        request -- the shim may resend once carrying the same idempotency
+ *        request -- a client may resend once carrying the same idempotency
  *        token so the daemon can replay a cached result (SPEC.md).
  *   e -- expensive/external: a provider round trip the caller pays for
  *        (reasoning, embeddings, LLM text-to-SQL generation). A dropped
@@ -24,15 +23,10 @@
  */
 
 /* Search and discovery */
-/* fractal_sfs_converge is the table-free convergence function: it runs
- * SFS toward the query direction, it is NOT a retrieval function. It
- * was renamed from fractal_search (2026-11-18) and there is NO alias:
- * fractal_search below is the tombstone that refuses the old call and
- * names the new name. The indexed search (fractal_search over a
- * DATASOURCE) is a Java-side operation in the extension, because it has
- * to read the datasource and the index's cells -- see
- * druid-extension/src/main/java/com/fractalsqlabs/fractalsql/druid/
- * FractalSqlIndex.java. */
+/* fractal_sfs_converge runs SFS toward the query direction; it is not a
+ * retrieval function. fractal_search here only refuses, naming it: the search
+ * over a datasource is done by the extension, which has to read the datasource
+ * and the index's cells (see FractalSqlIndex.java). */
 X(fractal_sfs_converge, STR, r)
 X(fractal_search, STR, r)
 X(fractal_search_explore, STR, r)

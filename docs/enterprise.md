@@ -16,24 +16,21 @@ they simply have to trust.
 
 ## Delivery
 
-The ledger/audit core symbols are **enterprise-gated** in the core: they are
-absent from the community sovereign archive on every platform, and
-the vendor header marks them "absent from a community-compiled object". A
-static link against the community archive therefore cannot resolve them at
-all.
+The ledger operations and the audit record reader are **enterprise-gated**:
+the community engine (`libfractalsql-community-sovereign-java.jar`) does not
+contain them.
 
 On Druid the tier is the **separately licensed FractalSQL Enterprise core**,
 installed by whoever holds the licence and loaded at run time. It is *not*
 part of the extension JAR and *not* part of the community drop: the
-extension's native payload links only the community archive, and the
-enterprise library is `dlopen`'d on first use, by `fractalsqld` (see the
+enterprise library is loaded on first use, by `fractalsqld` (see the
 [FractalSQL Daemon](fractalsql-daemon.md#provider-keys) page for its config keys).
 
 ```ini
 # fractalsqld.conf, on the host that runs the daemon (beside the broker).
-enterprise_lib = /opt/fractalsql/enterprise/libfractalsql-enterprise-sovereign-c.so
+enterprise_lib = /opt/fractalsql/enterprise/libfractalsql-enterprise-sovereign-java.jar
 enterprise_ledger_path = /var/lib/fractalsql/fractalsql_ledger.dat
-enterprise_ledger_key =
+# enterprise_ledger_key = <a secret>   # optional; leave the line out for no HMAC. An empty value is refused.
 enterprise_require_signature = true
 ```
 
@@ -59,22 +56,22 @@ service user can read them, and name the library in `fractalsqld.conf` with an
 keep the reasoning plugin in `/usr/lib/fractalsql-druid/fractalsqld/`, so
 `/usr/lib/fractalsql-druid/fractalsqld/enterprise/` is the natural place; the
 Docker image uses `/opt/fractalsql/enterprise/`, built in from
-`include/<platform>/` when the pair was dropped there (see
+`include/common/` when the pair was dropped there (see
 [Docker demo](docker-demo.md#the-enterprise-tier-opt-in)).
 
 ```ini
 # /etc/fractalsql/fractalsqld.conf
-enterprise_lib = /usr/lib/fractalsql-druid/fractalsqld/enterprise/libfractalsql-enterprise-sovereign-c.so
+enterprise_lib = /usr/lib/fractalsql-druid/fractalsqld/enterprise/libfractalsql-enterprise-sovereign-java.jar
 ```
 
 Then apply it with `fsqlctl reload`. There is no rebuild of the extension and no
-Druid restart: the library is `dlopen`'d on the next ledger call. The tier's own
+Druid restart: the daemon loads the library on the next ledger call. The tier's own
 status says whether it loaded:
 
 ```bash
 curl -s -X POST -H 'Content-Type: application/json' \
   -d '{"action":"status"}' http://localhost:8082/fractalsql/ledger
-# {"loaded": true, "library": "/usr/lib/fractalsql-druid/fractalsqld/enterprise/libfractalsql-enterprise-sovereign-c.so",
+# {"loaded": true, "library": "/usr/lib/fractalsql-druid/fractalsqld/enterprise/libfractalsql-enterprise-sovereign-java.jar",
 #  "ledger_path": "/var/lib/fractalsql/fractalsql_ledger.dat", "edition": "Community", "destructive_locked": false}
 ```
 
@@ -94,23 +91,20 @@ calls return to the *enterprise tier not loaded* error, with no recompile. The
 extension and every community primitive keep working unchanged, the chain file
 stays where it is, and `fractal_ledger_verify` still verifies it.
 
-**The library must match the core the extension links.** The enterprise
-core's ledger functions read the *same* `fsql_ctx` the extension's community
-archive created: the context is made by the community build and handed to the
-enterprise build's functions, so the two builds must agree on the context's
-layout. The loader compares their `fsql_abi_version()` and refuses a library from
-a different ABI line. That check catches an ABI break; it does not by itself
-catch two builds from the same ABI line that differ in other ways, so the stronger
-requirement is **the same core commit**: use an enterprise library built from the
-commit the community archive was (`include/VERSION` names it).
+**The library must match the engine the daemon runs on.** The enterprise
+library's classes join the engine's own packages, which is what lets them work
+on the daemon's sessions, so both must be builds of the same engine version
+(`include/common/JAVA_VERSION` names the community one). The daemon refuses a
+jar that lacks the ledger classes, or that carries a class outside the engine's
+packages.
 
 ### Detached signature verification (mandatory by default)
 
-The eight-symbol link-proof check only proves a file has the right function
-*names*. A tampered file with the same names sails through it untouched, so a
-valid detached Ed25519 signature — a sibling `<path>.sig` file, exactly 64
-raw bytes — is verified over the library's **exact bytes** against a fixed
-FractalSQLabs public key before the library is loaded.
+A file that merely looks like the library proves nothing: a tampered jar can
+carry all the right class names. So a valid detached Ed25519 signature — a
+sibling `<path>.sig` file, exactly 64 raw bytes — is verified over the
+library's **exact bytes** against a fixed FractalSQLabs public key before
+anything in it is loaded.
 
 * An **invalid** signature (present but wrong) is **always refused**,
   whatever the settings say: unambiguous tamper evidence, unlike a merely
@@ -120,10 +114,9 @@ FractalSQLabs public key before the library is loaded.
   `FRACTALSQL_ENTERPRISE_REQUIRE_SIGNATURE=0` in the daemon's environment).
   It is the operator's setting, not a session's: the daemon refuses to let a
   query's session change it.
-* The **verified bytes** are what get loaded, through a private temporary
-  copy — not the path, which a writer with access to the directory could
-  swap between the check and the load. The bytes are re-verified after the
-  load for the same reason.
+* The **verified bytes** are what get loaded, from memory — not the path,
+  which a writer with access to the directory could swap between the check and
+  the load.
 * The library path is **locked** once a library has loaded: the loaded image
   is the trust anchor. Re-pointing it needs a node restart.
 
@@ -131,8 +124,8 @@ New enterprise releases only need a fresh signature from the same long-lived
 key; the extension never needs rebuilding, which preserves the drop-in
 design a hash pin would have broken.
 
-The verification runs in `fractalsqld`, using OpenSSL's Ed25519, so the
-Druid extension links no crypto library.
+The verification runs in `fractalsqld`, using the Java runtime's own Ed25519,
+so the Druid extension needs no crypto library.
 
 ## The chain
 
@@ -198,26 +191,41 @@ the blob can pass it instead.
 
 **`fractal_audit_log`** writes to the kind=2 chain: a second, independent
 append-only chain alongside kind=1's QTL blobs, with the same hash-chain and
-CSV-mirror guarantees. The payload is stored verbatim as text, inside a `{"type":...,"entry":...}` wrapper.
+CSV-mirror guarantees. The payload must be JSON. It is stored inside a `{"type":...,"entry":...}` wrapper, after any redaction, and the daemon adds the reserved `_actor` field.
+Setting `FRACTALSQL_AUDIT_REQUIRE_ACTOR=1` in the daemon's environment makes it refuse a record that names no
+session. The extension always names one, so this applies to other clients of the daemon.
+
+**On a cluster with authorization,** the functions in this table that change the
+ledger are closed to queries by default. Call them through `POST
+/fractalsql/call` (or the `/fractalsql/ledger` endpoint), with a login that
+holds `CONFIG WRITE` on the `fractalsql` resource. With
+[signed calls](druid-integration.md#signed-calls-guarded-functions-in-sql) on,
+flush, load and audit logging also work in SQL with constant arguments. Compact,
+the resets and the destructive lock never do: they cannot be undone. See
+[Security on a cluster with authentication](druid-integration.md#26-security-on-a-cluster-with-authentication).
 
 **Locking the destructive operations.** `fractal_ledger_flush()`,
 `fractal_ledger_compact()`, `fractal_ledger_reset_soft()`,
 `fractal_ledger_reset_hard()` and `fractal_audit_log()` refuse once
-`fractal_lock_destructive()` has been called. The latch is **one-way**: it
-holds for the life of the node, and nothing in SQL clears it, so SQL that
-runs later — including SQL a reasoning agent generated — cannot undo it. A
-node restart does.
+`fractal_lock_destructive()` has been called. The latch is **one-way**:
+nothing in SQL clears it, so SQL that runs later, including SQL a reasoning
+agent generated, cannot undo it.
 
-The latch is node-level rather than per-connection, because a Druid node has
-no connection. A read-only deployment therefore sets it at startup instead of
-running a statement:
+The call latches two things. The Druid process that ran it refuses until that
+process restarts. `fractalsqld` also latches: it then refuses
+`fractal_ledger_load()` as well, for every Druid process that uses it, until
+the daemon restarts.
+
+A read-only deployment sets the property below on every Druid process instead
+of running a statement:
 
 ```properties
 druid.fractalsql.ledger.read_only=true
 ```
 
-which latches the node as it starts, so the refusal does not depend on
-anybody remembering to run a statement.
+The process then refuses the operations listed above from the moment it
+starts. Loading and reading the ledger still work, and the daemon is not
+latched.
 
 ### Destructive operations are off by default
 
@@ -232,8 +240,6 @@ Without it a node nobody configured cannot have its audit chain destroyed by a q
 node's log. `FRACTAL_LEDGER_FLUSH` (sealing the ledgers into the chain) is routine and is not affected. The read-only latch above still
 wins: a latched node refuses even with the switch on. Who may run SQL at all is Druid's own authorisation to decide; restrict the
 statement with Druid's authoriser wherever you enable this.
-
-This default changed: earlier builds allowed these operations unless the node was latched.
 
 ## The multimodal portfolio
 
@@ -312,7 +318,7 @@ sets what the chain keeps:
 | --- | --- |
 | `none` (default) | The text as it is. |
 | `hash` | `sha256:<hex> len=<bytes>`: equal texts stay comparable, the text itself is not kept. |
-| `truncate` | The first 64 characters. |
+| `truncate` | The first 64 bytes. |
 
 Redaction applies to nested fields too. Identifiers, counts, statuses and the attribution block are stored
 unchanged. It does not encrypt anything: use volume encryption and file permissions for the file itself.
@@ -378,8 +384,7 @@ By default the ledger *fades*: the Shadow weights decay as new feedback arrives,
 `FRACTALSQL_LEDGER_RETENTION=exact` in the environment of the process that hosts the ledger to keep every Shadow
 weight exactly as recorded instead. `fade` is the default; any other value is reported in the log and treated as
 `fade`. The mode is applied to each session's context the first time the enterprise library is in use for it.
-`exact` needs an enterprise library from core 2.0.28 or later (one that exports `fsql_ledger_set_retention`); against an
-older library the request is refused in the log and the ledger stays at `fade`, never silently.
+The daemon needs an Enterprise library from core 2.0.28 or later; an older one is not loaded.
 
 For enterprise editions, licensing, and support, contact
 **enterprise@fractalsqlabs.com**.

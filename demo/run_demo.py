@@ -21,10 +21,15 @@ Three Druid-specific behaviours:
   ``INSERT INTO ... SELECT ... FROM UNNEST(...) PARTITIONED BY ALL``,
   which is ordinary SQL and needs no special handling here.
 
+On a cluster with authentication, set DRUID_USER and DRUID_PASSWORD to the login the
+demos should run with. It is sent to every endpoint above, so use https on any
+network you do not trust.
+
 Standard library only, Python 3.8+.
 """
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -295,10 +300,22 @@ def strip_comments(text):
     return out.strip()
 
 
+def web_request(url, **kwargs):
+    """A request carrying the login from DRUID_USER and DRUID_PASSWORD, when they are set."""
+    request = urllib.request.Request(url, **kwargs)
+    user = os.environ.get("DRUID_USER")
+    if user:
+        login = "{}:{}".format(user, os.environ.get("DRUID_PASSWORD", ""))
+        # Not carried along if a server redirects the request elsewhere.
+        request.add_unredirected_header(
+            "Authorization", "Basic " + base64.b64encode(login.encode("utf-8")).decode("ascii"))
+    return request
+
+
 def post_json(url, payload, timeout=300):
     """POST a JSON body and return (status, parsed body)."""
     data = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
+    request = web_request(
         url, data=data, headers={"Content-Type": "application/json"}, method="POST"
     )
     try:
@@ -322,7 +339,7 @@ def get_json(url, timeout=60):
     # literal 127.0.0.1 on a loaded host) is retried a few times before it fails the kit. HTTP errors are answers, not retried.
     for attempt in range(6):
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as response:
+            with urllib.request.urlopen(web_request(url), timeout=timeout) as response:
                 body = response.read().decode("utf-8", "replace")
                 status = response.status
             break
@@ -785,7 +802,7 @@ def run_service_call(match, body, service_url, previous=None):
     if previous is not None and "$candidate" in body:
         body = body.replace('"$candidate"', json.dumps(candidate_of(previous)))
     url = service_url.rstrip("/") + "/fractalsql/" + path.lstrip("/")
-    request = urllib.request.Request(
+    request = web_request(
         url,
         data=body.encode("utf-8"),
         headers={"Content-Type": "application/json"},

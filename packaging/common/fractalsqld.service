@@ -8,6 +8,9 @@ User=fractalsql
 Group=fractalsql
 RuntimeDirectory=fractalsql
 StateDirectory=fractalsql
+# The daemon's heap (default 1g) and extra JVM options. Change them with: systemctl edit fractalsqld
+#Environment=FSQLD_HEAP=2g
+#Environment=FSQLD_JAVA_OPTS=
 ExecStart=/usr/bin/fractalsqld -c /etc/fractalsql/fractalsqld.conf
 Restart=on-failure
 RestartSec=2

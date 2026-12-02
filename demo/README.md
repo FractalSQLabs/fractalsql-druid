@@ -56,6 +56,10 @@ Or every demo in the directory:
 python3 demo/run_demo.py --dir demo
 ```
 
+The demo stack has no authentication, so everything in the demos runs as it is.
+For a cluster that has it, see
+[On a cluster with authentication](#on-a-cluster-with-authentication).
+
 The runner splits the script into statements, submits the writes as MSQ
 tasks and **waits** for them, runs the reads against the SQL endpoint, and
 prints the results tab-separated. A statement that fails prints
@@ -78,6 +82,42 @@ sit in the demo file as comments, so the file is still readable SQL:
   materialised into a datasource, so a later statement can query it.
   An agent's verdict is exactly the kind of thing a demo's own headline
   check needs to read.
+
+## On a cluster with authentication
+
+Give the runner a login in the environment. It is sent to every endpoint, so use
+`https` on any network you do not trust.
+
+```sh
+export DRUID_USER=demo
+read -rs DRUID_PASSWORD && export DRUID_PASSWORD
+python3 demo/run_demo.py --dir demo
+```
+
+The demos create and replace datasources, so the login needs:
+
+| Permission | Why |
+| --- | --- |
+| `STATE` `READ` and `CONFIG` `WRITE` on `fractalsql` | The extension's endpoints, and the demos that change the monitor, the ledger or an index |
+| `DATASOURCE` `.*` `READ` and `WRITE` | The fixtures and results |
+| `EXTERNAL` `READ`, if your cluster secures input sources | The fixtures are ingested from inline data |
+
+Most demos call `fractal_reason` or `fractal_embed` in SQL, which a cluster with
+authorization closes by default. Choose one of these on every node:
+
+- **Signed calls (recommended).** Set
+  `druid.fractalsql.sql.signing_key`, and `druid.fractalsql.sql.sign_tasks=true`
+  for `benchmark.sql` and `benchmark-api-reference.sql`, which call them while
+  ingesting. Read what a signature
+  [does not protect against](../docs/druid-integration.md#signed-calls-guarded-functions-in-sql)
+  first, `sign_tasks` in particular.
+- **Open the functions**, on a cluster used only for demos:
+  `druid.fractalsql.sql.provider_functions=true` and
+  `druid.fractalsql.sql.manage_functions=true`. Every user who can send a query
+  can then call them.
+
+Steps that cannot be undone, such as resetting the ledger, already go through the
+endpoints in the demo files, so they work either way.
 
 ## How the demos run on Druid
 
@@ -204,8 +244,8 @@ The library path is **operator** configuration on Druid —
 `enterprise_lib` in `fractalsqld.conf` — not a
 per-request setting: a request's query context may not re-point the
 enterprise core. The library itself is installed with the daemon (the
-daemon build picks up `libfractalsql-enterprise-sovereign-c.so` and its `.sig` sidecar from
-`include/<platform>/`, beside the community core, when they are there); it is not part of
+daemon build picks up `libfractalsql-enterprise-sovereign-java.jar` and its `.sig` sidecar from
+`include/common/`, beside the community engine, when they are there); it is not part of
 the extension JAR and not part of the community drop. Without it the demo
 takes the dormant path.
 
@@ -287,6 +327,10 @@ scripts from before this function existed (single-table, no FKs,
 driving `fractal_reason()` directly to validate the approach) — kept
 for history, not the recommended starting point.
 
+**Running generated SQL.** A request that runs a generated statement sets `auto_execute`. The operator setting
+`druid.fractalsql.auto_execute` can refuse it (`off`) or reject a statement that calls the model (`strict`); the
+default, `on`, runs it. See [Running generated SQL](../docs/text-to-sql-setup.md#running-generated-sql).
+
 ## Industry vertical demos
 
 Forty-two runnable walkthroughs — thirty-five **domain kits** and seven
@@ -355,9 +399,9 @@ python3 demo/run_demo.py --file demo/demo-vertical-quant-finance.sql
   (content + behavior vectors, weighted).
 - **[demo-vertical-sovereign-edge-ai.sql](demo-vertical-sovereign-edge-ai.sql)** —
   Sovereign, Edge & Autonomous Systems AI. FractalSQL's whole story fits
-  this vertical natively — search and optimization run as pure C inside
-  the extension on the Druid node itself (over JNI), and reasoning is
-  the extension's own HTTP call to the provider, so no external
+  this vertical natively — search and optimization run inside the
+  extension on the Druid node itself, and reasoning is a call from
+  `fractalsqld`, on the same host, to the provider, so no external
   vector-DB service is required. A 50-node edge-compute fleet: Sniper
   Search for an ideal node profile, Scout Discovery for diverse fleet
   profiles, `fractal_dimension_boxcount` over a facility deployment

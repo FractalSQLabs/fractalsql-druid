@@ -33,7 +33,7 @@ public class TextToSqlFlowTest {
 
     private HttpServer druid;
     private FakeDaemon fake;
-    private FractalSqlResource resource;
+    private AllowedResource resource;
     private volatile int explainStatus = 200;
 
     @BeforeEach
@@ -70,7 +70,7 @@ public class TextToSqlFlowTest {
         final ReasoningBridge bridge = new ReasoningBridge(daemon);
         final FractalSqlService service = new FractalSqlService(config, bridge, () -> props);
         final FractalSqlEnterprise enterprise = new FractalSqlEnterprise(config, daemon);
-        resource = new FractalSqlResource(service, new FractalSqlAgents(service, bridge, enterprise), bridge,
+        resource = new AllowedResource(service, new FractalSqlAgents(service, bridge, enterprise), bridge,
                 new FractalSqlVectorizer(service, bridge), new FractalSqlIndex(service, daemon),
                 enterprise, new FractalSqlSessions());
     }

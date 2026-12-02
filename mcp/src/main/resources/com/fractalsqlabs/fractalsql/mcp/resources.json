@@ -1,0 +1,124 @@
+{
+ "agents": {
+  "agents": [
+   {
+    "agent": "fractal_agent_anomaly_triage",
+    "problem": "Is this entity's metric series drifting into a new regime? (table-backed)",
+    "recipe": "drift exponent on one entity's series -> LLM triage"
+   },
+   {
+    "agent": "fractal_agent_regime_triage",
+    "problem": "Is this single series in a regime change? (array-in, no table)",
+    "recipe": "DFA + drift over one series -> LLM triage"
+   },
+   {
+    "agent": "fractal_agent_track_anomaly",
+    "problem": "Did this vessel/host track deviate from the fleet?",
+    "recipe": "trajectory deviation + heading DFA -> LLM triage"
+   },
+   {
+    "agent": "fractal_agent_detour_classify",
+    "problem": "Did this vehicle detour, and how complex is its GPS trace?",
+    "recipe": "trajectory deviation + box-counting -> LLM classify"
+   },
+   {
+    "agent": "fractal_agent_network_coverage_alert",
+    "problem": "Is my sensor grid's coverage degrading?",
+    "recipe": "spatial morphology + telemetry drift -> LLM alert"
+   },
+   {
+    "agent": "fractal_agent_allocate",
+    "problem": "What's the best cardinality-constrained allocation?",
+    "recipe": "SFS Sharpe optimizer -> LLM rationale"
+   },
+   {
+    "agent": "fractal_agent_rebalance_sibling",
+    "problem": "Rebalance, and compare to the nearest historical allocation?",
+    "recipe": "optimizer + trajectory search -> LLM rationale"
+   },
+   {
+    "agent": "fractal_agent_diverse_portfolios",
+    "problem": "Give me several distinct good portfolios, not just one? (enterprise)",
+    "recipe": "multimodal optimizer -> LLM tradeoff summary"
+   },
+   {
+    "agent": "fractal_agent_route_task",
+    "problem": "Which sub-agent should handle this incoming task?",
+    "recipe": "nearest-capability search + budget accounting -> LLM rationale"
+   },
+   {
+    "agent": "fractal_agent_schedule_workload",
+    "problem": "Which node should this workload land on (with vector refinement)?",
+    "recipe": "fractal_search refine + nearest node -> LLM rationale"
+   },
+   {
+    "agent": "fractal_agent_outlier_intercept",
+    "problem": "Should I block this proposed action (is it near a known-bad state)?",
+    "recipe": "distance-to-bad-state safety barrier -> LLM justification"
+   },
+   {
+    "agent": "fractal_agent_patient_deterioration_triage",
+    "problem": "Triage a patient against a cohort + baseline->current drift",
+    "recipe": "cohort search + trajectory drift -> LLM triage"
+   },
+   {
+    "agent": "fractal_agent_data_analyst",
+    "problem": "Ask a natural-language question over my tables",
+    "recipe": "NL->SQL->execute -> LLM analysis"
+   },
+   {
+    "agent": "fractal_agent_recall_hybrid",
+    "problem": "Recall similar past memories, restricted by a metadata filter",
+    "recipe": "cohort-restricted vector recall (no LLM)"
+   },
+   {
+    "agent": "fractal_agent_recommend_diverse",
+    "problem": "Recommend diverse items, avoiding recently-rejected ones",
+    "recipe": "repulsion-diverse top-k (no LLM)"
+   },
+   {
+    "agent": "fractal_agent_feedback_audit",
+    "problem": "Audit my recommender's diversity health",
+    "recipe": "diversify loop + collapse detection (no LLM, self-disables)"
+   }
+  ]
+ },
+ "resources": [
+  {
+   "description": "fractal_schema_context()'s own output, live (not cached): the plain-text schema description a reasoning call sees. Read it before composing a fractal_text_to_sql / fractal_sql_agent call, exactly the way the install docs recommend auditing it first. Auto-discovery pulls every datasource; give the server's Druid identity only the datasources the model may see.",
+   "mimeType": "text/plain",
+   "name": "Schema context",
+   "uri": "fractalsql://schema"
+  },
+  {
+   "description": "The resolved, non-secret subset of the reasoning / text-to-sql / enterprise config surface for THIS session's connection. NEVER the reasoning token or the ledger HMAC key (those are secrets and are never read back through any resource or tool).",
+   "mimeType": "application/json",
+   "name": "Resolved config (non-secret)",
+   "uri": "fractalsql://config"
+  },
+  {
+   "description": "fractal_ledger_verify(1)'s own JSON audit report, exposed as a resource so a periodic-context-refresh flow can pull the CISO audit state the same way it pulls the schema. Returns the clean 'enterprise tier not loaded' condition on Community, same as the tool.",
+   "mimeType": "application/json",
+   "name": "Ledger verify report (kind=1, QTL chain)",
+   "uri": "fractalsql://ledger/1"
+  },
+  {
+   "description": "fractal_ledger_verify(2): the general decision-audit chain walk (O(n)), same contract as fractalsql://ledger/1.",
+   "mimeType": "application/json",
+   "name": "Ledger verify report (kind=2, decision-audit chain)",
+   "uri": "fractalsql://ledger/2"
+  },
+  {
+   "description": "One entry per vectorizer on the node that serves the call: its id, source datasource, text and embedding columns, state and queue counts (the same data as the fractal_vectorizer_status tool). The registry lives in the extension on that node.",
+   "mimeType": "application/json",
+   "name": "Vectorizer status",
+   "uri": "fractalsql://vectorizer/status"
+  },
+  {
+   "description": "Static, generated-from-docs catalog: the full 'which agent should I use' decision table api-agency.md ships, so a client can pull the whole picture in one resource read instead of parsing sixteen tool descriptions.",
+   "mimeType": "application/json",
+   "name": "Agent catalog",
+   "uri": "fractalsql://agents"
+  }
+ ]
+}

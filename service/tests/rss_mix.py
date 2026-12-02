@@ -71,7 +71,7 @@ def main():
     sock, keyfile = sys.argv[1:3]
     key = fc.load_key(keyfile)
     # The mix is repeated, so that a pass is long enough for the daemon
-    # (and, for the JVM daemon, the JVM itself) to be doing real work
+    # (and the JVM itself) to be doing real work
     # rather than warming up: a pass that takes a millisecond measures
     # the start-up, not the growth.
     repeat = int(os.environ.get("FSQL_RSS_MIX_REPEAT", "20"))

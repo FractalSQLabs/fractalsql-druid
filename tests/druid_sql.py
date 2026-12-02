@@ -35,7 +35,7 @@ def q(sql):
 
 
 v = q("SELECT FRACTAL_VERSION()")
-check("FRACTAL_VERSION is the extension's version", v == "2.0.0", v)
+check("FRACTAL_VERSION is the extension's version", v == "2.1.0", v)
 check("FRACTAL_EDITION answers", q("SELECT FRACTAL_EDITION()") in ("Community", "Enterprise"))
 check("a vector function over text", q("SELECT FRACTAL_VECTOR_NORM('[3,4]')") == 5.0)
 check("a vector result is the text form", str(q("SELECT FRACTAL_VECTOR_NORMALIZE('[3,4]')")).startswith("["))

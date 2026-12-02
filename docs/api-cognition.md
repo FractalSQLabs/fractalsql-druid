@@ -17,15 +17,20 @@ Dispatches a natural language query and a context payload to the configured LLM 
 ```sql
 fractal_reason(
     query   text,
-    context text DEFAULT '{}'
+    context text    -- JSON text; '{}' for none
 ) RETURNS text
 ```
+
+Both arguments are given: a Druid SQL function has a fixed number of them.
 
 ### Arguments
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
 | `query` | `text` | (Required) | The question or instruction for the LLM. |
 | `context` | `text` | `'{}'` | A JSON payload containing search results, schema, or other data. |
+
+### How often the model is called
+A call whose arguments are all constants is made once and its answer reused for every row of the query, on each server that evaluates it: `fractal_vector_cosine_distance("emb", fractal_embed('refund policy'))` embeds the phrase once, not once per row. A call that reads a column is made as the rows are read: at least once for each distinct value, and Druid may reuse the answer where a value repeats in a single string column.
 
 ### Reasoning Effort
 Hybrid-thinker models' internal reasoning trace is throttled via the `think` setting (`SELECT fractal_config_set('think', 'medium', 'my-session');`) and related keys -- see [Reasoning Setup: Reasoning Effort](reasoning-setup.md#reasoning-effort).
@@ -85,7 +90,7 @@ fractal_text_to_sql(
 
 ### Safety Pipeline
 1. **Keyword pre-check**: raw-text first-keyword screen rejects multi-statement / DDL / utility candidates before any parse.
-2. **Allowlist**: the statement type must be permitted (e.g. `SELECT` only). On Druid the check is the broker's own planner: the candidate is parsed with `EXPLAIN PLAN FOR`, which never executes it.
+2. **Allowlist**: the statement type must be permitted (e.g. `SELECT` only), and no function that changes what the node or cluster holds may be called, however its name is written. Druid's own SQL parser reads the candidate for this.
 3. **Parse-Check**: `EXPLAIN PLAN FOR` against the broker *is* the mechanical check here -- and a stronger one than a plain parse, because it consults the engine that will actually run the statement. A construct a plain parse would accept and Druid's planner rejects is caught here with the planner's own error.
 
 ---

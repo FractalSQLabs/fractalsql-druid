@@ -92,6 +92,21 @@ public class ReasoningBridge {
     }
 
     /**
+     * Why a model-written statement may not run, or null when it may. The daemon applies the operator's statement
+     * allowlist; a statement it passes is then read with Druid's own parser for calls that change state or reach
+     * outside the cluster. A check that cannot be made refuses.
+     */
+    public String statementRefusal(String sql)
+    {
+        try {
+            final FsqClient.Result r = daemon.client().call("fractal_t2s_check_allowlist", sql);
+            return r.isNull() ? FractalSqlStatementCheck.refusal(sql) : r.text();
+        } catch (FsqClient.FsqException e) {
+            return "the statement could not be checked: " + e.getMessage();
+        }
+    }
+
+    /**
      * Ask the model to judge a candidate, in the review context.
      *
      * @return {@code PASS} when the candidate is accepted, otherwise the model's critique, which begins

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Daniel Gardiner d/b/a FractalSQLabs
-"""Drive the daemon's enterprise seam against the stand-in library (mock_enterprise.c), through answers the real library never gives.
+"""Drive the daemon's enterprise seam against the stand-in library (enterprise-standin/), through answers the real library never gives.
 
 usage: enterprise_mock.py SOCKET KEYFILE MODEFILE VARIANT
-  VARIANT  full      the stand-in exports every symbol: the answers are checked
-           nopf      the optional portfolio symbols are missing: those calls decline, the ledger calls work
-           noreq     a required symbol is missing: the library is refused, every enterprise call errors
+  VARIANT  full      the stand-in has every class: the answers are checked
+           nopf      the optional portfolio class is missing: those calls decline, the ledger calls work
+           noreq     the required ledger class is missing: the library is refused, every enterprise call errors
 The daemon must answer afterwards in every case.
 """
 import json
@@ -80,12 +80,12 @@ if variant == "full":
     for k in ("pareto", "pareto0"):
         expect(k + " answers", base[k][0] == 0, base[k])
 elif variant == "nopf":
-    expect("the ledger works without the portfolio symbols", base["fractal_ledger_truth_count"][0] == 0, base["fractal_ledger_truth_count"])
+    expect("the ledger works without the portfolio class", base["fractal_ledger_truth_count"][0] == 0, base["fractal_ledger_truth_count"])
     for k in ("multimodal", "multimodal_ex", "pareto"):
         expect(k + " declines", base[k][0] != 0 or base[k][1] in (None, "", "null"), base[k])
 else:
     for k in ("fractal_ledger_flush", "audit_unpack", "fractal_ledger_truth_count"):
-        expect(k + " errors with a required symbol missing", base[k][0] != 0, base[k])
+        expect(k + " errors with the ledger class missing", base[k][0] != 0, base[k])
 
 # ---- the library fails every call, with several different codes
 for rc in (-1, -45, -47, -57, 7, 2147483647, -2147483647):
@@ -116,12 +116,12 @@ r = calls_all()
 mode(nan=1, nfound=4)
 r = calls_all()
 
-# ---- the audit decoder: growing, refusing, overclaiming
-for unpack in ("grow", "grow", "huge", "overclaim", "fail", "empty", "ok"):
+# ---- the audit decoder: refusing, answering with too much, answering with nothing
+for unpack in ("huge", "fail", "empty", "ok"):
     mode(unpack=unpack)
     r = calls_all()
     if variant == "full":
-        want_err = unpack in ("huge", "overclaim", "fail")
+        want_err = unpack in ("huge", "fail")
         expect("audit_unpack in mode %s" % unpack, (r["audit_unpack"][0] != 0) == want_err or unpack == "empty", r["audit_unpack"])
 
 # ---- a mix of everything at once, then back to normal

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Daniel Gardiner d/b/a FractalSQLabs
 """service/tests/test_rename.py -- the fleet-wide rename of the table-free
-convergence function (gate 46).
+convergence function.
 
 The table-free convergence function was RENAMED fractal_search ->
 fractal_sfs_converge on 2026-11-18: it runs SFS toward the query direction,

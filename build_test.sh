@@ -14,25 +14,22 @@
 #   ./build_test.sh --llm URL        use this OpenAI-compatible endpoint for the stack gates instead of the mock
 #                                    (set FSQLD_REASONING_MODEL and FSQLD_EMBED_MODEL; FSQLD_THINK defaults to low)
 #   ./build_test.sh --keep           leave the daemon and the stack running afterwards
-#   ./build_test.sh --asan | --ubsan | --tsan    rebuild the C daemon and the MCP server with that sanitizer, in a private copy, and run
-#                                    the daemon and MCP gates against them (a report in a log is a failure)
-#   ./build_test.sh --coverage       the same with gcov, then a report for src (the C daemon and the extension's Java) and a second one
-#                                    for mcp: lines, functions and branches, against an 80% target (best effort)
-#   ./build_test.sh --fuzz           libFuzzer on the MCP server's parsers and on the daemon's own parsers
-#                                    (FSQL_FUZZ_SECS per target, default 30; eleven targets, so about five minutes)
-#   ./build_test.sh --analyze        static analysis of the C sources (gcc -fanalyzer, clang-tidy, cppcheck) against the
-#                                    accepted findings in tests/analysis/baseline.txt
-#   ./build_test.sh --analyze-cpp    the same for the MCP server's C++17 (clang-tidy, cppcheck) against tests/analysis/baseline-cpp.txt;
-#                                    clang-tidy over the C++ is slow (about two to three minutes on four processes), so it is a mode, not a gate
+#   ./build_test.sh --asan | --ubsan | --tsan    run the daemon and MCP gates with the Java programs' assertions on (the daemon
+#                                    and the MCP server are Java, so there is no native code for a sanitizer to instrument)
+#   ./build_test.sh --coverage       JaCoCo over the same gates, then a report for src (the daemon, its client and the extension) and
+#                                    a second one for mcp: lines, functions and branches, against an 80% target (best effort)
+#   ./build_test.sh --fuzz           random mutation of what the MCP server and the daemon parse
+#                                    (FSQL_FUZZ_SECS per MCP target, default 30; the daemon runs four times that)
 #   ./build_test.sh --fault          a provider that hangs, answers garbage, errors or cuts off; a daemon killed mid-call; bad inputs at start
-#   ./build_test.sh --profile        valgrind memcheck over the C daemon and the MCP server
+#   ./build_test.sh --profile        peak memory of the MCP server under the protocol, limit and every-tool suites
 #
 # What is tested
-#   * fractalsqld, in both forms: the C daemon (the reference) and the JVM daemon (the one the Druid
-#     deployment runs). Both must answer the same wire protocol the same way.
+#   * fractalsqld: the wire protocol, recorded reference answers, configuration, security, the ledger, behaviour under load and
+#     failure.
 #   * The four reasoning contexts (chat, text-to-SQL, review, embed), by checking what each sends to a
 #     deterministic mock provider.
-#   * The enterprise tier: signature checking, the ledger, the dormant path.
+#   * The enterprise tier: signature checking, the ledger, the dormant path. Without the licensed library in include/common,
+#     a stand-in built from service/tests/enterprise-standin takes its place.
 #   * The extension: unit tests, packaging, and (with Docker) the real Druid cluster.
 #   * The MCP server: the tool table and its locks, the alignment contract, the protocol, and (with
 #     Docker) every tool family against the live cluster.
@@ -79,26 +76,19 @@ while [ $# -gt 0 ]; do
     --tsan) SAN=tsan;;
     --coverage) COV=1;;
     --fuzz) MODE=fuzz;;
-    --analyze) MODE=analyze;;
-    --analyze-cpp) MODE=analyze_cpp;;
     --fault) MODE=fault;;
     --profile) MODE=profile;;
-    -h|--help) sed -n 2,30p "$0"; exit 0;;
+    -h|--help) sed -n 2,40p "$0" | sed -n '/^set -u/q;p'; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
   shift
 done
 
-# Native modes: --asan / --ubsan / --tsan / --coverage rebuild the C daemon and the MCP server instrumented, in a private copy of the tree
-# (the copy re-runs this script with FSQL_NATIVE=1), and run the daemon and MCP gates against them. The JVM daemon is not instrumented.
+# Instrumented modes: --asan / --ubsan / --tsan / --coverage run the gates in a private copy of the tree (the copy re-runs this
+# script with FSQL_NATIVE=1). Under a sanitizer mode the daemon and the MCP server run with assertions on, and under coverage with
+# the JaCoCo agent.
 SAN="${FSQL_SAN:-$SAN}"; COV="${FSQL_COV:-$COV}"; NATIVE="${FSQL_NATIVE:-0}"
-SANMAKE=""
-case "$SAN" in asan) SANMAKE="ASAN=1";; ubsan) SANMAKE="UBSAN=1";; tsan) SANMAKE="TSAN=1";; esac
-[ "$COV" = 1 ] && SANMAKE="COVERAGE=1"
-KINDS="c jvm"; DK=jvm
-[ "$NATIVE" = 1 ] && { KINDS="c"; DK=c; }
-VG=""   # set by --profile: a valgrind command line that wraps the C daemon
-export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0:halt_on_error=1}" UBSAN_OPTIONS="${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1}" TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=1}"
+[ -n "$SAN" ] && export FSQL_MCP_JAVA_OPTS="${FSQL_MCP_JAVA_OPTS:-} -ea -esa"
 
 pass() { PASS=$((PASS+1)); echo "PASS  $*"; }
 fail() { FAIL=$((FAIL+1)); echo "FAIL  $*"; }
@@ -107,23 +97,44 @@ check() { # check "name" command...
   local name="$1"; shift
   if "$@" >"$ART/last.out" 2>&1; then pass "$name"; else fail "$name"; sed 's/^/      /' "$ART/last.out" | tail -8; fi
 }
+check_retry() { # check_retry "name" command...   as check, but a failure is tried once more: for steps that depend on a package mirror, a model or the host keeping up
+  local name="$1"; shift
+  if "$@" >"$ART/last.out" 2>&1; then pass "$name"; return; fi
+  cp "$ART/last.out" "$ART/first-attempt.out"; echo "      retrying once: $name"; tail -4 "$ART/first-attempt.out" | sed 's/^/      /'
+  sleep 20
+  check "$name" "$@"
+}
+mvn_check() { # mvn_check "name" mvn arguments...   as check, but the run is tried again when the package repository rate-limits
+             # it: the wait grows with each attempt, and the update of anything the last attempt could not fetch is forced.
+             # A cold repository is a crawl through every artifact, so each attempt is slow; the retries are for the
+             # window in which the repository refuses to serve, not for a build that is broken.
+             # The last attempt asks the mirror instead: Central refuses a runner that asks for a lot at once,
+             # and that refusal can outlast any wait.
+  local name="$1"; shift
+  local attempt pause=60
+  for attempt in 1 2 3; do
+    case "$attempt" in
+      1) (cd druid-extension && $NICE mvn -q -B "$@") >"$ART/mvn.out" 2>&1 && { pass "$name"; return; } ;;
+      2) (cd druid-extension && $NICE mvn -q -B -U "$@") >"$ART/mvn.out" 2>&1 && { pass "$name"; return; } ;;
+      *) (cd druid-extension && $NICE mvn -q -B -U -s "$MIRROR_SETTINGS" "$@") >"$ART/mvn.out" 2>&1 && { pass "$name"; return; } ;;
+    esac
+    cp "$ART/mvn.out" "$ART/mvn-first.out"
+    [ "$attempt" = 3 ] && break
+    if [ "$attempt" = 2 ]; then
+      echo "      Central is refusing this runner; asking the mirror instead"
+    else
+      echo "      the build did not fetch everything; trying again in ${pause}s"
+    fi
+    tail -4 "$ART/mvn-first.out" | sed 's/^/      /'
+    sleep "$pause"; pause=$((pause * 3))
+  done
+  fail "$name"; sed 's/^/      /' "$ART/mvn.out" | tail -8
+}
 expect_fail() { # expect_fail "name" command...   the command must exit non-zero
   local name="$1"; shift
   if "$@" >"$ART/last.out" 2>&1; then fail "$name (it succeeded)"; else pass "$name"; fi
 }
 have() { command -v "$1" >/dev/null 2>&1; }
-
-# The sanitized processes need a fixed address space layout: ThreadSanitizer refuses the
-# layouts a high-entropy ASLR kernel produces ("unexpected memory mapping"), and
-# AddressSanitizer's allocator can fail to reserve its region for the same reason (the
-# runtime dies at start-up with "AddressSanitizer:DEADLYSIGNAL", and then spins). setarch -R
-# turns the randomization off for the process and for everything it starts. It needs
-# CAP_SYS_ADMIN, so it is used only where it works; this is about the test run only, and
-# the shipped binaries are unaffected.
-SAN_PREFIX=""
-if have setarch && setarch "$(uname -m)" -R true >/dev/null 2>&1; then
-  SAN_PREFIX="setarch $(uname -m) -R"
-fi
 
 # ---------------------------------------------------------------------------------------------
 # Helpers: the mock provider and a daemon under test
@@ -144,27 +155,20 @@ mock_stop() { [ -n "$MOCK_PID" ] && kill "$MOCK_PID" 2>/dev/null; MOCK_PID=""; }
 DPID=""
 DAEMON_WRAP=""   # a program the daemon is started through (the file-size case in gate 30)
 D="$ART/d"
-FSQLD_C="$ROOT/service/build/fractalsqld"
+FSQLD="$ROOT/service/build/fractalsqld"   # starts the jar below; FSQLD_JAVA_OPTS adds JVM options
 FSQLD_JAR="$ROOT/service/build/jvm/fractalsqld.jar"
-FSQLD_JNI="$ROOT/service/build/jvm/libfsqld_jni.so"
 FSQLCTL="$ROOT/service/build/fsqlctl"
-# The platform key of this machine: the directory name of its native payload.
-host_platform() {
-  case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64) echo linux-x86_64;;
-    Linux-aarch64|Linux-arm64) echo linux-aarch64;;
-    Darwin-x86_64) echo darwin-x86_64;;
-    Darwin-arm64) echo darwin-arm64;;
-    *) echo "unsupported-$(uname -s)-$(uname -m)";;
-  esac
-}
-
-# The reasoning plugin and the enterprise library are the ones built for THIS machine: a
-# payload for another architecture cannot be loaded here at all, so the daemon would
-# refuse every call that needs a provider.
-HOST_PLAT="$(host_platform)"
-PLUGIN="$ROOT/include/$HOST_PLAT/fractalsql-reasoning-http.so"
-ENTLIB="$ROOT/include/$HOST_PLAT/libfractalsql-enterprise-sovereign-c.so"
+PLUGIN="$ROOT/include/common/fractalsql-reasoning-http.jar"
+MIRROR_SETTINGS="$ROOT/scripts/ci/maven-mirror-settings.xml"   # where Maven asks when Central refuses
+ENTLIB="$ROOT/include/common/libfractalsql-enterprise-sovereign-java.jar"
+# JVM options for the daemons under test. The ones the operator set and the sanitizer flags are shared: the
+# daemon in the container reads FSQLD_JAVA_OPTS as well. The coverage agent is not shared: its jar is on this
+# machine, so it is given to the daemon this harness starts and to nothing else.
+SHARED_JAVA_OPTS="${FSQLD_JAVA_OPTS:-}"
+[ -n "$SAN" ] && SHARED_JAVA_OPTS="$SHARED_JAVA_OPTS -ea -esa"
+DAEMON_JAVA_OPTS="$SHARED_JAVA_OPTS"
+[ "$COV" = 1 ] && [ -n "${FSQL_DAEMON_AGENT:-}" ] && DAEMON_JAVA_OPTS="$DAEMON_JAVA_OPTS $FSQL_DAEMON_AGENT"
+export FSQLD_JAVA_OPTS="$SHARED_JAVA_OPTS"
 
 # daemon_conf FILE [extra lines...]: a config that points at the mock provider
 daemon_conf() {
@@ -185,35 +189,27 @@ daemon_conf() {
   } > "$f"
 }
 
-# daemon_start KIND CONF [ENV=VAL...]   KIND is c or jvm
+# daemon_start CONF [ENV=VAL...]
 daemon_start() {
-  local kind="$1" conf="$2"; shift 2
+  local conf="$1"; shift
   rm -f "$D/d.sock"; : > "$D/daemon.log"
-  # Under ASAN the daemon's leaks are checked: the sanitizer reports
-  # them when the process exits, and daemon_stop reads the log.
-  local sanenv=()
-  [ "$SAN" = asan ] && sanenv=("ASAN_OPTIONS=detect_leaks=1:halt_on_error=1" \
-                               "LSAN_OPTIONS=suppressions=$ROOT/tests/lsan.supp:print_suppressions=1")
-  if [ "$kind" = c ]; then
-    env "$@" "${sanenv[@]}" $NICE $VG $DAEMON_WRAP "$FSQLD_C" -c "$conf" >"$D/daemon.log" 2>&1 &
-  else
-    env "$@" "${sanenv[@]}" $NICE java -Dfsqld.native="$FSQLD_JNI" -jar "$FSQLD_JAR" -c "$conf" >"$D/daemon.log" 2>&1 &
-  fi
+  # The options come first, so a caller that sets its own (the heap of the starved daemon) wins.
+  env FSQLD_JAVA_OPTS="$DAEMON_JAVA_OPTS" "$@" $NICE $DAEMON_WRAP "$FSQLD" -c "$conf" >"$D/daemon.log" 2>&1 &
   DPID=$!
-  local tries=100; [ -n "$VG" ] && tries=900   # valgrind starts slowly
-  for _ in $(seq 1 "$tries"); do [ -S "$D/d.sock" ] && return 0; kill -0 "$DPID" 2>/dev/null || return 1; sleep 0.2; done
+  for _ in $(seq 1 150); do [ -S "$D/d.sock" ] && return 0; kill -0 "$DPID" 2>/dev/null || return 1; sleep 0.2; done
   return 1
 }
-# Stopping a daemon also says what the sanitizer or valgrind saw: a report in its log is a failure.
+# A stack trace in the daemon's log is an exception nobody handled.
+uncaught() { grep -qE '^Exception in thread|^[[:space:]]+at [a-zA-Z_$][a-zA-Z0-9_$.]*[(/]' "$1" 2>/dev/null; }
+# Stopping a daemon also looks at what it logged. OOM_EXPECTED=1 while a gate starves the daemon of memory: a thread
+# can then run out before any code of the daemon's is there to catch it.
+OOM_EXPECTED=""
 daemon_stop() {
-  local rc=0
-  [ -n "$DPID" ] && { kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; rc=$?; }
+  [ -n "$DPID" ] && { kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; }
   DPID=""; rm -f "$D/d.sock"
-  if [ -n "$SAN" ] && grep -qE 'AddressSanitizer|LeakSanitizer|ThreadSanitizer|UndefinedBehaviorSanitizer|runtime error:' "$D/daemon.log" 2>/dev/null; then
-    fail "the $SAN build reported a problem in the daemon log"; sed 's/^/      /' "$D/daemon.log" | head -30
-  fi
-  if [ -n "$VG" ] && { [ "$rc" = 99 ] || grep -q '^==[0-9]*== ERROR SUMMARY: [1-9]' "$D/daemon.log" 2>/dev/null; }; then
-    fail "valgrind reported errors in the daemon"; sed 's/^/      /' "$D/daemon.log" | grep -v "^      $" | head -40
+  if uncaught "$D/daemon.log" && { [ -z "$OOM_EXPECTED" ] \
+       || grep -E '^Exception in thread|^Exception: ' "$D/daemon.log" | grep -qv 'java\.lang\.OutOfMemoryError'; }; then
+    fail "the daemon logged an uncaught exception"; grep -E -B3 -A10 '^Exception in thread|^[[:space:]]+at ' "$D/daemon.log" | head -30 | sed 's/^/      /'
   fi
 }
 ctl() { FSQLCTL_SOCKET="$D/d.sock" FSQLCTL_KEY="$D/hmac.key" "$FSQLCTL" "$@"; }
@@ -228,77 +224,74 @@ trap cleanup EXIT
 # Gates
 # ---------------------------------------------------------------------------------------------
 gate_01_build_daemon() {
-  # The C daemon and its command-line client compile clean under -Werror with no database headers.
-  check "make daemon and fsqlctl${SAN:+ ($SAN)}" $NICE make -C service all $SANMAKE
-  check "fractalsqld built" test -x "$FSQLD_C"
+  # The daemon, its command-line client and their launchers build clean (javac -Werror).
+  check "make the daemon and fsqlctl" $NICE make -C service all
+  check "fractalsqld built" test -x "$FSQLD"
   check "fsqlctl built" test -x "$FSQLCTL"
-  check "the daemon needs no database client library" bash -c "! ldd '$FSQLD_C' | grep -qiE 'mysql|mariadb|sqlite'"
 }
 
 gate_02_build_jvm() {
-  check "make jvm (JNI library and server jar)" $NICE make -C service jvm
-  check "native library built" test -f "$FSQLD_JNI"
-  check "server jar built" test -f "$FSQLD_JAR"
+  check "make jvm (the daemon's jar)" $NICE make -C service jvm
+  check "daemon jar built" test -f "$FSQLD_JAR"
   check "the jar names its main class" bash -c "unzip -p '$FSQLD_JAR' META-INF/MANIFEST.MF | grep -q 'Main-Class: com.fractalsqlabs.fractalsql.daemon.Fsqld'"
+  check "the engine jar sits beside it" test -f "$ROOT/service/build/jvm/libfractalsql-community-sovereign-java.jar"
+  check "the daemon jar carries no native code" bash -c "unzip -Z1 '$FSQLD_JAR' | grep -q . && ! unzip -Z1 '$FSQLD_JAR' | grep -qE '\.(so|dylib|dll|jnilib)$|^native/'"
+  check "the engine and provider jars in include/common match their checksums" bash -c "cd include/common && python3 -I - <<'PY'
+import hashlib
+for line in open('.artifacts.sha256'):
+    digest, name = line.split()
+    assert hashlib.sha256(open(name, 'rb').read()).hexdigest() == digest, name
+PY"
 }
 
 gate_03_jvm_selftest() {
   check "the settings table in the reasoning-setup guide names every configuration key" python3 -I tests/check_config_docs.py "$ROOT"
+  check "every function call in the guides gives the arguments Druid accepts" python3 -I tests/check_doc_calls.py "$ROOT"
   check "server self-test (frames, HMAC vector, cache, config)" $NICE make -C service jvm-test
 }
 
-gate_04_protocol_c() {
+gate_04_protocol() {
   mock_start || { fail "mock provider did not start"; return; }
   daemon_conf "$D/c.conf"
-  if daemon_start c "$D/c.conf"; then
-    check "C daemon: ping and key check" ctl check
-    check "C daemon: protocol conformance" python3 service/tests/conformance.py "$D/d.sock" "$D/hmac.key" "$D/daemon.log"
-  else fail "C daemon did not start"; tail -5 "$D/daemon.log"; fi
+  if daemon_start "$D/c.conf"; then
+    check "ping and key check" ctl check
+    check "client arguments, output and exit statuses" python3 service/tests/ctl_surface.py "$FSQLCTL" "$D/d.sock" "$D/hmac.key"
+    check "protocol conformance" python3 service/tests/conformance.py "$D/d.sock" "$D/hmac.key" "$D/daemon.log"
+  else fail "the daemon did not start"; tail -5 "$D/daemon.log"; fi
   daemon_stop; mock_stop
 }
 
-gate_05_protocol_jvm() {
-  mock_start || { fail "mock provider did not start"; return; }
-  daemon_conf "$D/j.conf"
-  if daemon_start jvm "$D/j.conf"; then
-    check "JVM daemon: ping and key check" ctl check
-    check "JVM daemon: protocol conformance" python3 service/tests/conformance.py "$D/d.sock" "$D/hmac.key" "$D/daemon.log"
-  else fail "JVM daemon did not start"; tail -5 "$D/daemon.log"; fi
-  daemon_stop; mock_stop
+gate_05_mutation() {
+  # Random mutation of what the daemon parses: requests on the wire, argument text, the config file, the ledger.
+  # The finding the fuzzer keeps is written beside the run's other output, so it survives the log.
+  FSQL_FUZZ_FINDING="$ART/fuzz-finding.log" \
+    check "twenty seconds of mutated input: only documented refusals" $NICE make -C service jvm-fuzz SECS="${FSQL_MUTATION_SECS:-20}" SEED="${FSQL_MUTATION_SEED:-20261127}"
 }
 
-gate_06_parity() {
-  # The JVM daemon answers pure calls exactly as the C daemon does.
+gate_06_reference() {
+  # Deterministic calls answer with exactly the recorded bytes.
   daemon_conf "$D/p.conf"
-  local calls=("fractal_version" "fractal_edition" "fractal_vector_norm s:[3,4]" "fractal_vector_dims s:[1,2,3]"
-               "fractal_vector_normalize s:[3,4]" "fractal_vector_l2_distance s:[0,0] s:[3,4]"
-               "fractal_vector_cosine_distance s:[1,0] s:[0,1]" "fractal_t2s_check_allowlist s:SELECT\ 1"
-               "fractal_t2s_check_allowlist s:DROP\ TABLE\ x" "fractal_config_keys")
-  daemon_start c "$D/p.conf" || { fail "C daemon did not start"; return; }
-  : > "$D/parity.c"; for c in "${calls[@]}"; do eval "ctl call $c" >> "$D/parity.c" 2>&1; done
+  if daemon_start "$D/p.conf"; then
+    check "the recorded reference answers, bit for bit" python3 service/tests/reference.py "$D/d.sock" "$D/hmac.key" service/tests/reference_answers.json
+  else fail "the daemon did not start"; fi
   daemon_stop
-  daemon_start jvm "$D/p.conf" || { fail "JVM daemon did not start"; return; }
-  : > "$D/parity.j"; for c in "${calls[@]}"; do eval "ctl call $c" >> "$D/parity.j" 2>&1; done
-  daemon_stop
-  check "JVM and C daemons agree on ${#calls[@]} pure calls" diff "$D/parity.c" "$D/parity.j"
 }
 
 gate_07_contexts() {
-  # Four reasoning contexts, checked against what each sends to the provider, for both daemons and
-  # all three chat modes. The chat mode is the only one that is configurable.
+  # Four reasoning contexts, checked against what each sends to the provider, in all three chat
+  # modes. The chat mode is the only one that is configurable.
   mock_start || { fail "mock provider did not start"; return; }
   daemon_conf "$D/x.conf"
-  local kind mode
-  for kind in $KINDS; do for mode in text code json; do
-    : > "$D/req.log"
+  local mode
+  for mode in text code json; do
     local envv=("FSQL_X=1"); [ "$mode" != text ] && envv=("FSQL_REASONING_HTTP_RESPONSE_MODE=$mode")
     # the request log is the mock's own; point the checker at it
     : > "$ART/mock.log"
-    if daemon_start "$kind" "$D/x.conf" "${envv[@]}"; then
-      check "$kind daemon, chat mode $mode: contexts" python3 service/tests/contexts.py "$D/d.sock" "$D/hmac.key" "$ART/mock.log" "$mode"
-    else fail "$kind daemon did not start"; fi
+    if daemon_start "$D/x.conf" "${envv[@]}"; then
+      check "chat mode $mode: contexts" python3 service/tests/contexts.py "$D/d.sock" "$D/hmac.key" "$ART/mock.log" "$mode"
+    else fail "the daemon did not start"; fi
     daemon_stop
-  done; done
+  done
   mock_stop
 }
 
@@ -306,18 +299,18 @@ gate_08_daemon_config() {
   daemon_conf "$D/ok.conf"
   # a world-readable key file is refused at start
   cp "$D/ok.conf" "$D/perm.conf"; chmod 0644 "$D/hmac.key"
-  expect_fail "a world-readable hmac key is refused" timeout 5 "$FSQLD_C" -c "$D/perm.conf"
+  expect_fail "a world-readable hmac key is refused" timeout 5 "$FSQLD" -c "$D/perm.conf"
   chmod 0600 "$D/hmac.key"
   daemon_conf "$D/range.conf" "t2s_max_attempts = 99"
-  expect_fail "t2s_max_attempts outside [1,10] is refused at start" timeout 5 "$FSQLD_C" -c "$D/range.conf"
-  daemon_conf "$D/path.conf" "enterprise_lib = relative/lib.so"
-  expect_fail "a relative enterprise_lib is refused at start" timeout 5 "$FSQLD_C" -c "$D/path.conf"
+  expect_fail "t2s_max_attempts outside [1,10] is refused at start" timeout 5 "$FSQLD" -c "$D/range.conf"
+  daemon_conf "$D/path.conf" "enterprise_lib = relative/lib.jar"
+  expect_fail "a relative enterprise_lib is refused at start" timeout 5 "$FSQLD" -c "$D/path.conf"
   daemon_conf "$D/allow.conf" "t2s_allowed_statements = anything"
-  expect_fail "an unknown t2s_allowed_statements value is refused" timeout 5 "$FSQLD_C" -c "$D/allow.conf"
+  expect_fail "an unknown t2s_allowed_statements value is refused" timeout 5 "$FSQLD" -c "$D/allow.conf"
   # reload: a good edit applies, a bad edit is refused and the running configuration stays
   mock_start
   daemon_conf "$D/r.conf"
-  daemon_start $DK "$D/r.conf" || { fail "JVM daemon did not start"; return; }
+  daemon_start "$D/r.conf" || { fail "the daemon did not start"; return; }
   check "reload with no change" ctl reload
   cp "$D/r.conf" "$D/r.good"; echo "t2s_max_attempts = 99" >> "$D/r.conf"
   expect_fail "a reload with a bad provider value is refused" ctl reload
@@ -330,7 +323,7 @@ gate_08_daemon_config() {
 
 gate_09_daemon_security() {
   daemon_conf "$D/s.conf" "max_connections = 3" "idle_timeout_secs = 2"
-  daemon_start $DK "$D/s.conf" || { fail "JVM daemon did not start"; return; }
+  daemon_start "$D/s.conf" || { fail "the daemon did not start"; return; }
   check "security: refusals, limits and idle timeout" python3 service/tests/security.py "$D/d.sock" "$D/hmac.key"
   # the socket carries no access for others, and the private directory it was bound in is gone
   check "the daemon socket is owner and group only, with no staging directory left" \
@@ -338,7 +331,7 @@ gate_09_daemon_security() {
   daemon_stop
   # a uid that is not on the allow-list is refused
   daemon_conf "$D/u.conf"; sed -i "s/^allowed_uids = .*/allowed_uids = 65534/" "$D/u.conf"
-  daemon_start $DK "$D/u.conf" || { fail "JVM daemon did not start"; return; }
+  daemon_start "$D/u.conf" || { fail "the daemon did not start"; return; }
   expect_fail "a caller whose uid is not allowed is refused" ctl ping
   daemon_stop
   # The text-to-SQL policy table: every case in tests/svc/t2s_policy_cases.py, against the
@@ -346,51 +339,48 @@ gate_09_daemon_security() {
   local pmode
   for pmode in select select_insert_update; do
     daemon_conf "$D/pol.conf"
-    daemon_start $DK "$D/pol.conf" "FRACTALSQL_TEXT_TO_SQL_ALLOWED_STATEMENTS=$pmode" || { fail "the daemon did not start (text-to-SQL policy)"; continue; }
+    daemon_start "$D/pol.conf" "FRACTALSQL_TEXT_TO_SQL_ALLOWED_STATEMENTS=$pmode" || { fail "the daemon did not start (text-to-SQL policy)"; continue; }
     check "the text-to-SQL policy table ($pmode): every case matches the documented rules" python3 service/tests/t2s_policy.py "$D/d.sock" "$D/hmac.key" "$pmode"
     daemon_stop
   done
   # The two surfaces that call a model, against a provider that answers what it is told: generate returns the fenced block's
   # interior; review reads the verdict off the front of the answer (the word PASS, not the letters).
-  check "text-to-SQL generate and review against a scripted provider" python3 service/tests/t2s_surfaces.py "$FSQLD_C" "$PLUGIN" "$D/hmac.key"
+  check "text-to-SQL generate and review against a scripted provider" python3 service/tests/t2s_surfaces.py "$FSQLD" "$PLUGIN" "$D/hmac.key"
 }
 
-# The enterprise library the enterprise gates run against: the REAL one when include/ has it, otherwise the stand-in
-# (service/tests/mock_enterprise.c, built here). Sets ENT_USE (its path), ENT_KIND (real | mock) and ENT_CONF (extra daemon-conf words:
-# the stand-in is unsigned, so the signature requirement is switched off for it). The stand-in answers the same entry points but not the
-# real ledger's content, so the checks that need the real library test ENT_KIND.
+# The enterprise library the enterprise gates run against: the real one when include/common has it, otherwise the stand-in
+# (service/tests/enterprise-standin, built here). Sets ENT_USE (its path), ENT_KIND (real | mock) and ENT_CONF (extra daemon-conf
+# words: the stand-in is unsigned, so the signature requirement is switched off for it). The stand-in answers the same calls but
+# not the real ledger's content, so the checks that need the real library test ENT_KIND.
 ENT_USE=""; ENT_KIND=real; ENT_CONF=""
+standin_build() { bash service/tests/enterprise-standin/build.sh "$1" "${2:-full}"; }
 ent_resolve() {
   if [ -f "$ENTLIB" ]; then ENT_USE="$ENTLIB"; ENT_KIND=real; ENT_CONF=""; return 0; fi
-  have cc || { fail "no enterprise library in include/ and no C compiler for the stand-in"; return 1; }
   mkdir -p "$D/standin"
-  ENT_USE="$D/standin/ent.so"; ENT_KIND=mock; ENT_CONF="enterprise_require_signature = false"
-  [ -f "$ENT_USE" ] || cc -shared -fPIC -O1 -o "$ENT_USE" service/tests/mock_enterprise.c 2>"$D/standin/build.log" \
+  ENT_USE="$D/standin/ent.jar"; ENT_KIND=mock; ENT_CONF="enterprise_require_signature = false"
+  [ -f "$ENT_USE" ] || standin_build "$ENT_USE" 2>"$D/standin/build.log" \
     || { cat "$D/standin/build.log" >&2; fail "the stand-in enterprise library did not build"; return 1; }
   return 0
 }
 
 gate_10_enterprise() {
   ent_resolve || return
-  local kind
-  for kind in $KINDS; do
-    daemon_conf "$D/e.conf" "enterprise_lib = $ENT_USE" ${ENT_CONF:+"$ENT_CONF"} "enterprise_ledger_path = $D/ledger.dat"
-    rm -f "$D"/ledger.dat*
-    daemon_start "$kind" "$D/e.conf" || { fail "$kind daemon did not start"; continue; }
-    check "$kind: the enterprise library ($ENT_KIND) loads" ctl call fractal_ledger_flush i:1
-    check "$kind: audit_log writes" ctl call fractal_audit_log s:test_event 's:{"n":1}' i:1 s:ci
-    check "$kind: the chain verifies" bash -c "FSQLCTL_SOCKET='$D/d.sock' FSQLCTL_KEY='$D/hmac.key' '$FSQLCTL' call fractal_ledger_verify i:1 | grep -q '\"ok\":true'"
-    daemon_stop
-  done
+  daemon_conf "$D/e.conf" "enterprise_lib = $ENT_USE" ${ENT_CONF:+"$ENT_CONF"} "enterprise_ledger_path = $D/ledger.dat"
+  rm -f "$D"/ledger.dat*
+  daemon_start "$D/e.conf" || { fail "the daemon did not start"; return; }
+  check "the enterprise library ($ENT_KIND) loads" ctl call fractal_ledger_flush i:1
+  check "audit_log writes" ctl call fractal_audit_log s:test_event 's:{"n":1}' i:1 s:ci
+  check "the chain verifies" bash -c "FSQLCTL_SOCKET='$D/d.sock' FSQLCTL_KEY='$D/hmac.key' '$FSQLCTL' call fractal_ledger_verify i:1 | grep -q '\"ok\":true'"
+  daemon_stop
   # a tampered signature is refused; no library is dormant, not a crash
-  mkdir -p "$D/t"; cp "$ENT_USE" "$D/t/ent.so"; head -c 64 /dev/urandom > "$D/t/ent.so.sig"
-  daemon_conf "$D/t.conf" "enterprise_lib = $D/t/ent.so" "enterprise_ledger_path = $D/ledger2.dat"
-  daemon_start $DK "$D/t.conf" || { fail "JVM daemon did not start"; return; }
+  mkdir -p "$D/t"; cp "$ENT_USE" "$D/t/ent.jar"; head -c 64 /dev/urandom > "$D/t/ent.jar.sig"
+  daemon_conf "$D/t.conf" "enterprise_lib = $D/t/ent.jar" "enterprise_ledger_path = $D/ledger2.dat"
+  daemon_start "$D/t.conf" || { fail "the daemon did not start"; return; }
   expect_fail "a tampered signature is refused" ctl call fractal_ledger_flush i:1
   check "the refusal names the signature" grep -q "signature" "$D/daemon.log"
   daemon_stop
   daemon_conf "$D/n.conf"
-  daemon_start $DK "$D/n.conf" || { fail "JVM daemon did not start"; return; }
+  daemon_start "$D/n.conf" || { fail "the daemon did not start"; return; }
   expect_fail "with no library the ledger is dormant" ctl call fractal_ledger_flush i:1
   check "the daemon is still up after a dormant call" ctl ping
   daemon_stop
@@ -398,37 +388,25 @@ gate_10_enterprise() {
 
 gate_11_extension() {
   if ! have mvn; then skip "mvn not installed"; return; fi
-  local plat ext lib; plat="$(host_platform)"
-  case "$plat" in unsupported-*) skip "no native payload for this platform ($plat)"; return;; esac
-  case "$plat" in darwin-*) ext=dylib;; *) ext=so;; esac
-  lib="druid-extension/src/main/native-resources/native/$plat/libfractalsql-jni.$ext"
-  # The payload is built here, from the vendored core archive, so the jar's shim always matches the sources it ships with.
-  check "native payload for $plat" sh druid-extension/src/main/native/build-native-linux.sh "$plat"
-  check "extension unit tests" bash -c "cd druid-extension && $NICE mvn -q test -Dfsql.platform=$plat ${FSQL_DRUID_VERSION:+-Ddruid.version=$FSQL_DRUID_VERSION}"
-  check "extension package" bash -c "cd druid-extension && $NICE mvn -q clean package -DskipTests ${FSQL_DRUID_VERSION:+-Ddruid.version=$FSQL_DRUID_VERSION}"
+  mvn_check "extension unit tests" test ${FSQL_DRUID_VERSION:+-Ddruid.version=$FSQL_DRUID_VERSION}
+  mvn_check "extension package" clean package -DskipTests ${FSQL_DRUID_VERSION:+-Ddruid.version=$FSQL_DRUID_VERSION}
   local jar; jar="$(ls druid-extension/target/fractalsql-druid-*.jar 2>/dev/null | head -1)"
-  check "the jar carries the $plat native payload" bash -c "unzip -l '$jar' | grep -q 'native/$plat/libfractalsql-jni.$ext'"
-  check "the jar carries the daemon client" bash -c "unzip -l '$jar' | grep -q 'FsqClient.class'"
-  check "the jar carries no HTTP provider client of its own" bash -c "! unzip -l '$jar' | grep -q 'ReasoningHttp'"
-  case "$plat" in
-    linux-*)
-      check "the extension links no provider library" bash -c "! ldd '$lib' | grep -qi curl"
-      check "the native payload has no undefined symbols" bash -c "! ldd -r '$lib' 2>&1 | grep -q 'undefined symbol'";;
-    darwin-*)
-      check "the extension links no provider library" bash -c "! otool -L '$lib' | grep -qi curl";;
-  esac
-  # A release jar carries every platform's payload; the release workflow assembles them and sets FSQL_ALL_PAYLOADS=1.
-  if [ "${FSQL_ALL_PAYLOADS:-0}" = 1 ]; then
-    local p
-    for p in linux-x86_64 linux-aarch64 darwin-x86_64 darwin-arm64; do
-      case "$p" in darwin-*) e=dylib;; *) e=so;; esac
-      check "the jar carries the $p native payload" bash -c "unzip -l '$jar' | grep -q 'native/$p/libfractalsql-jni.$e'"
-    done
-  fi
+  check "the engine jar in include/common matches its checksum" bash -c "cd include/common && python3 - <<'PY'
+import hashlib
+for line in open('.artifacts.sha256'):
+    digest, name = line.split()
+    assert hashlib.sha256(open(name, 'rb').read()).hexdigest() == digest, name
+PY"
+  # Without a jar there is nothing to look inside: say so, rather than report a missing file as a broken jar.
+  if [ -z "$jar" ]; then fail "the extension jar was built (no jar in druid-extension/target)"; return; fi
+  check "the jar carries the engine's Java classes" bash -c "unzip -Z1 '$jar' | grep -q 'fractalsql/core/CoreContext.class'"
+  check "the jar carries no native code" bash -c "unzip -Z1 '$jar' | grep -q . && ! unzip -Z1 '$jar' | grep -qE '\.(so|dylib|dll|jnilib)$|^native/'"
+  check "the jar carries the daemon client" bash -c "unzip -Z1 '$jar' | grep -q 'FsqClient.class'"
+  check "the jar carries no HTTP provider client of its own" bash -c "! unzip -Z1 '$jar' | grep -q 'ReasoningHttp'"
 }
 
 gate_12_mcp_build() {
-  check "make the MCP server${SAN:+ ($SAN)}" $NICE make -C mcp $SANMAKE
+  check "make the MCP server (javac, every warning an error)" $NICE make -C mcp
   check "the MCP server reports its version" bash -c "mcp/fractalsql-druid-mcp --version | grep -q '^2\\.'"
   # The manifest records the tool table; the count is checked against it rather
   # than written down here, so a release that adds tools does not have to
@@ -437,7 +415,7 @@ gate_12_mcp_build() {
   n="$(mcp/fractalsql-druid-mcp --list-tools | wc -l)"
   want="$(python3 -c "import json; print(len(json.load(open('mcp/manifest.json'))['tools']))")"
   check "the tool table matches the manifest ($want tools)" test "$n" -eq "$want"
-  check "the server binary has no database engine inside" bash -c "! strings mcp/fractalsql-druid-mcp | grep -q 'sqlite3_'"
+  check "the server carries no native code" bash -c "! unzip -Z1 mcp/fractalsql-druid-mcp 2>/dev/null | grep -qE '\\.(so|dylib|dll)$' && head -c 9 mcp/fractalsql-druid-mcp | grep -q '^#!/bin/sh'"
 }
 
 gate_13_mcp_locks() {
@@ -464,16 +442,18 @@ gate_29_mcp_mock() {
   [ -x mcp/fractalsql-druid-mcp ] || { fail "build the MCP server first (gate 12)"; return; }
   check "MCP against a stand-in Druid: every tool, then each way the engine or its proxy fails" python3 -I mcp/tests/mcp_mock_sweep.py mcp/fractalsql-druid-mcp
   check "MCP over HTTP: credential policy files in every shape, a hot reload, headers and body disagreeing, framing and limits" python3 -I mcp/tests/mcp_http_edges.py mcp/fractalsql-druid-mcp
+  check "MCP with auto_execute off on the node: running is refused, asking for the SQL is not" python3 -I mcp/tests/mcp_auto_execute_off.py mcp/fractalsql-druid-mcp
   check "MCP valid calls: each argument-dependent path in the adapters and the Druid client, against the stand-in Druid" python3 -I mcp/tests/mcp_valid_calls.py mcp/fractalsql-druid-mcp
   check "MCP to a Druid over TLS (certificate not checked, untrusted, trusted), a plain Druid on https, a reset connection, and error replies" python3 -I mcp/tests/mcp_druid_tls.py mcp/fractalsql-druid-mcp
-  have cc && check "MCP server under failing socket calls (EINTR, EAGAIN, ECONNRESET, EPIPE, short reads and writes, ...), over HTTP and towards Druid" python3 -I mcp/tests/mcp_syscall_faults.py mcp/fractalsql-druid-mcp
+  check "MCP: a function closed to queries is asked of /fractalsql/call with the same login, and nothing else is" python3 -I mcp/tests/mcp_closed_functions.py mcp/fractalsql-druid-mcp
+  check "MCP serving HTTPS with real certificates: each common key form, a chain, TLS 1.2 and 1.3, and pairs it must refuse" python3 -I mcp/tests/mcp_https_server.py mcp/fractalsql-druid-mcp
   check "MCP: a DRUID_URL that does not serve /fractalsql (404 or 405) is warned about once; a 500, a separate DRUID_FRACTALSQL_URL and a healthy endpoint are not" python3 -I mcp/tests/druid_service_warning.py mcp/fractalsql-druid-mcp
 }
 
 # A daemon that must either start and keep answering, or refuse to start without crashing.
 edge_case() { # edge_case LABEL [ENV=VAL...]   (the config is $D/edge.conf)
   local label="$1"; shift
-  if daemon_start c "$D/edge.conf" "$@"; then
+  if daemon_start "$D/edge.conf" "$@"; then
     local k
     ctl call fractal_ledger_flush i:1 >/dev/null 2>&1
     ctl call fractal_audit_log s:edge 's:{"n":1}' i:1 s:ci >/dev/null 2>&1
@@ -483,7 +463,8 @@ edge_case() { # edge_case LABEL [ENV=VAL...]   (the config is $D/edge.conf)
     check "$label: it starts and keeps answering" ctl ping
   else
     local rc=0; [ -n "$DPID" ] && { wait "$DPID" 2>/dev/null; rc=$?; }; DPID=""
-    check "$label: it refuses to start, without crashing" bash -c "[ $rc -lt 128 ] && ! grep -qiE 'segmentation|core dumped' '$D/daemon.log'"
+    if [ "$rc" -lt 128 ] && ! uncaught "$D/daemon.log"; then pass "$label: it refuses to start, without crashing"
+    else fail "$label: it crashed on start (status $rc)"; head -20 "$D/daemon.log" | sed 's/^/      /'; : > "$D/daemon.log"; fi
   fi
   daemon_stop
 }
@@ -497,7 +478,7 @@ gate_30_enterprise_edges() {
   local i n spec L="$D/edge-ledger.dat"
   daemon_conf "$D/edge.conf" "enterprise_lib = $ENT_USE" ${ENT_CONF:+"$ENT_CONF"} "enterprise_ledger_path = $L"
   rm -f "$D"/edge-ledger.dat* "$D"/pristine.*
-  daemon_start c "$D/edge.conf" || { fail "daemon did not start (enterprise edges: fresh)"; mock_stop; return; }
+  daemon_start "$D/edge.conf" || { fail "daemon did not start (enterprise edges: fresh)"; mock_stop; return; }
   for i in 1 2 3 4 5 6; do ctl call fractal_audit_log s:edge "s:{\"i\":$i}" i:1 s:ci >/dev/null 2>&1; done
   ctl call fractal_ledger_flush i:1 >/dev/null 2>&1
   daemon_stop
@@ -517,37 +498,41 @@ gate_30_enterprise_edges() {
   daemon_conf "$D/edge.conf" "enterprise_lib = $ENT_USE" ${ENT_CONF:+"$ENT_CONF"} "enterprise_ledger_path = $D/edge-open.dat"; edge_case "a ledger file readable by everyone"
   ln -sf "$D/pristine.dat" "$D/edge-link.dat"
   daemon_conf "$D/edge.conf" "enterprise_lib = $ENT_USE" ${ENT_CONF:+"$ENT_CONF"} "enterprise_ledger_path = $D/edge-link.dat"; edge_case "a ledger path that is a symbolic link"
-  # the library, its signature and the temp directory the verified copy is made in
+  # the library and its signature
   local T="$D/lib"; rm -rf "$T"; mkdir -p "$T"
-  daemon_conf "$D/edge.conf" "enterprise_lib = $ENT_USE" ${ENT_CONF:+"$ENT_CONF"} "enterprise_ledger_path = $D/edge-t.dat"
-  edge_case "a missing temp directory" TMPDIR=/nonexistent/dir
-  : > "$T/afile"; edge_case "a temp directory that is a file" TMPDIR="$T/afile"
-  edge_case "a temp directory that is far too long" TMPDIR="/tmp/$(printf 'd%.0s' $(seq 1 4300))"
-  edge_case "a temp directory that is read-only" TMPDIR=/proc
-  edge_case "an empty temp directory setting" TMPDIR=
   local bad
   for bad in nosig sigempty sigshort sigzero sigbig sigdir libcut libgarbage libempty; do
-    rm -rf "$T/c"; mkdir -p "$T/c"; cp "$ENTLIB" "$T/c/ent.so"; cp "$ENTLIB.sig" "$T/c/ent.so.sig" 2>/dev/null
+    rm -rf "$T/c"; mkdir -p "$T/c"; cp "$ENT_USE" "$T/c/ent.jar"; cp "$ENT_USE.sig" "$T/c/ent.jar.sig" 2>/dev/null
     case "$bad" in
-      nosig)     rm -f "$T/c/ent.so.sig";;
-      sigempty)  : > "$T/c/ent.so.sig";;
-      sigshort)  head -c 10 /dev/urandom > "$T/c/ent.so.sig";;
-      sigzero)   head -c 64 /dev/zero > "$T/c/ent.so.sig";;
-      sigbig)    head -c 200000 /dev/urandom > "$T/c/ent.so.sig";;
-      sigdir)    rm -f "$T/c/ent.so.sig"; mkdir "$T/c/ent.so.sig";;
-      libcut)    head -c 1000 "$ENTLIB" > "$T/c/ent.so";;
-      libgarbage) head -c 40000 /dev/urandom > "$T/c/ent.so";;
-      libempty)  : > "$T/c/ent.so";;
+      nosig)     rm -f "$T/c/ent.jar.sig";;
+      sigempty)  : > "$T/c/ent.jar.sig";;
+      sigshort)  head -c 10 /dev/urandom > "$T/c/ent.jar.sig";;
+      sigzero)   head -c 64 /dev/zero > "$T/c/ent.jar.sig";;
+      sigbig)    head -c 200000 /dev/urandom > "$T/c/ent.jar.sig";;
+      sigdir)    rm -f "$T/c/ent.jar.sig"; mkdir "$T/c/ent.jar.sig";;
+      libcut)    head -c 1000 "$ENT_USE" > "$T/c/ent.jar";;
+      libgarbage) head -c 40000 /dev/urandom > "$T/c/ent.jar";;
+      libempty)  : > "$T/c/ent.jar";;
     esac
-    daemon_conf "$D/edge.conf" "enterprise_lib = $T/c/ent.so" "enterprise_ledger_path = $D/edge-t.dat"; edge_case "a signed library gone wrong ($bad)"
+    daemon_conf "$D/edge.conf" "enterprise_lib = $T/c/ent.jar" "enterprise_ledger_path = $D/edge-t.dat"; edge_case "a signed library gone wrong ($bad)"
   done
   daemon_conf "$D/edge.conf" "enterprise_lib = $T" "enterprise_ledger_path = $D/edge-t.dat"; edge_case "an enterprise library that is a directory"
-  daemon_conf "$D/edge.conf" "enterprise_lib = $T/no-such.so" "enterprise_ledger_path = $D/edge-t.dat"; edge_case "an enterprise library that is not there"
+  daemon_conf "$D/edge.conf" "enterprise_lib = $T/no-such.jar" "enterprise_ledger_path = $D/edge-t.dat"; edge_case "an enterprise library that is not there"
   daemon_conf "$D/edge.conf" "enterprise_lib = $D/hmac.key" "enterprise_ledger_path = $D/edge-t.dat"; edge_case "an enterprise library that is a text file"
   # a ledger that cannot grow: the write fails part way (a full disk, a file-size limit), the record is refused, the daemon keeps answering.
   # The limit is a count of 512-byte blocks, set by a wrapper around the daemon; SIGXFSZ is ignored so the failed write is an error, not a signal.
   local sz blk extra
-  printf '#!/bin/sh\ntrap "" XFSZ\nulimit -f "$FSQL_WRAP_FSIZE"\nexec "$@"\n' > "$D/fsize-wrap.sh"; chmod 700 "$D/fsize-wrap.sh"
+  cat > "$D/fsize-wrap.sh" <<'WRAP'
+#!/bin/sh
+trap "" XFSZ
+ulimit -f "$FSQL_WRAP_FSIZE"
+# The coverage agent writes its own file when the process ends. That write is the harness's bookkeeping and
+# not the daemon's, so the limit must not catch it.
+FSQLD_JAVA_OPTS=$(printf '%s\n' ${FSQLD_JAVA_OPTS:-} | grep -v '^-javaagent:' | tr '\n' ' ')
+export FSQLD_JAVA_OPTS
+exec "$@"
+WRAP
+  chmod 700 "$D/fsize-wrap.sh"
   sz="$(stat -c %s "$D/pristine.dat")"
   for extra in -1 0 1 3; do
     blk=$(( sz / 512 + extra )); [ "$blk" -lt 1 ] && blk=1
@@ -559,19 +544,17 @@ gate_30_enterprise_edges() {
 }
 
 gate_31_enterprise_mock() {
-  # The daemon's side of the enterprise seam against a stand-in library (service/tests/mock_enterprise.c): answers the real library never
-  # gives (errors, counts out of range, a result that overclaims, a buffer that has to grow) and a library with symbols missing.
+  # The daemon's side of the enterprise seam against the stand-in library (service/tests/enterprise-standin): answers the real
+  # library never gives (errors, counts out of range, results too large) and a library with parts missing.
   # It loads unsigned, so the signature requirement is switched off for this gate only.
-  command -v cc >/dev/null 2>&1 || { skip "no C compiler"; return; }
   mock_start || { fail "mock provider did not start"; return; }
-  local M="$D/mockent" spec v flags
+  local M="$D/mockent" v
   mkdir -p "$M"
-  for spec in full: nopf:-DNO_PORTFOLIO noreq:-DNO_REQUIRED; do
-    v="${spec%%:*}"; flags="${spec#*:}"
+  for v in full nopf noreq; do
     : > "$M/mode"
-    check "build the stand-in enterprise library ($v)" cc -shared -fPIC -O1 $flags -o "$M/$v.so" service/tests/mock_enterprise.c
-    daemon_conf "$D/mockent.conf" "enterprise_lib = $M/$v.so" "enterprise_ledger_path = $M/$v-ledger.dat" "enterprise_require_signature = false"
-    daemon_start c "$D/mockent.conf" FSQL_MOCK_ENT_MODE="$M/mode" || { fail "daemon did not start (stand-in enterprise library: $v)"; daemon_stop; continue; }
+    check "build the stand-in enterprise library ($v)" standin_build "$M/$v.jar" "$v"
+    daemon_conf "$D/mockent.conf" "enterprise_lib = $M/$v.jar" "enterprise_ledger_path = $M/$v-ledger.dat" "enterprise_require_signature = false"
+    daemon_start "$D/mockent.conf" FSQL_MOCK_ENT_MODE="$M/mode" || { fail "daemon did not start (stand-in enterprise library: $v)"; daemon_stop; continue; }
     check "the enterprise seam against the stand-in library ($v)" python3 service/tests/enterprise_mock.py "$D/d.sock" "$D/hmac.key" "$M/mode" "$v"
     check "the daemon still answers ($v)" ctl ping
     daemon_stop
@@ -585,91 +568,16 @@ gate_31_enterprise_mock() {
 # checks the produced binaries rather than the flags on the command line.
 # ---------------------------------------------------------------------------------------------
 
-# hardening_report LABEL FILE: print the hardening properties of one ELF file. Used for the
-# binaries that are REPORTED, not checked (the prebuilt ones in include/, which are not built here).
-hardening_report() {
-  local label="$1" f="$2"
-  [ -f "$f" ] || { echo "    $label: not present"; return; }
-  local pie="no" relro="no" canary="no" nx="yes" fortify=0
-  readelf -h "$f" 2>/dev/null | grep -q 'Type:.*DYN' && pie="yes"
-  readelf -lW "$f" 2>/dev/null | grep -q GNU_RELRO && relro="yes"
-  readelf -dW "$f" 2>/dev/null | grep -qE 'BIND_NOW|FLAGS.*NOW' && relro="full"
-  readelf -sW "$f" 2>/dev/null | grep -q '__stack_chk_fail' && canary="yes"
-  readelf -lW "$f" 2>/dev/null | grep 'GNU_STACK' | grep -qE 'RWE' && nx="no"
-  fortify="$(readelf -sW "$f" 2>/dev/null | grep -cE '__[a-z0-9_]+_chk')"
-  echo "    $label: pie=$pie relro=$relro stack_canary=$canary non_exec_stack=$nx fortify_symbols=$fortify"
-}
-
-# hardening_check LABEL FILE KIND: check one binary we build here. KIND is exec or so.
-# A shared object is not a position independent executable, so PIE is not required of it.
-hardening_check() {
-  local label="$1" f="$2" kind="$3"
-  if [ "$(uname -s)" = Darwin ]; then
-    check "$label: position independent" bash -c "otool -hv '$f' | grep -q PIE"
-    return 0
-  fi
-  have readelf || { skip "readelf is not installed (the hardening gate needs it)"; return; }
-  [ -f "$f" ] || { skip "$label is not built"; return; }
-  if [ "$kind" = exec ]; then
-    check "$label: position independent executable" bash -c "readelf -h '$f' | grep -q 'Type:.*DYN'"
-  fi
-  check "$label: full RELRO" bash -c "readelf -lW '$f' | grep -q GNU_RELRO && readelf -dW '$f' | grep -qE 'BIND_NOW|FLAGS.*NOW'"
-  check "$label: a stack canary" bash -c "readelf -sW '$f' 2>/dev/null | grep -q '__stack_chk_fail'"
-  check "$label: a non-executable stack" bash -c "! readelf -lW '$f' | grep 'GNU_STACK' | grep -qE 'RWE'"
-  # A fortified call: a binary that makes no fortifiable call may legitimately have none.
-  # The exemption list is explicit, and each entry says why.
-  case "$label" in
-    "fsqlctl") check "$label: a fortified call" bash -c "readelf -sW '$f' 2>/dev/null | grep -qE '__[a-z0-9_]+_chk'";;
-    *)         check "$label: a fortified call" bash -c "readelf -sW '$f' 2>/dev/null | grep -qE '__[a-z0-9_]+_chk'";;
-  esac
-}
-
-hardening_objects_check() {
-  local dir="$1" o
-  have readelf || return 0
-  [ -f "$dir/fractalsqld.o" ] || { skip "fractalsqld's own objects are not built"; return; }
-  check "fractalsqld's own objects: a stack canary" bash -c "readelf -sW '$dir/fractalsqld.o' 2>/dev/null | grep -q '__stack_chk_fail'"
-  check "fractalsqld's own objects: a fortified call" bash -c "readelf -sW '$dir/fractalsqld.o' 2>/dev/null | grep -qE '__[a-z0-9_]+_chk'"
-  check "the adapter's own objects: a stack canary and a fortified call" bash -c "c=0; f=0; for o in '$dir'/fractalsql*.o; do s=\$(readelf -sW \"\$o\" 2>/dev/null); echo \"\$s\" | grep -q '__stack_chk_fail' && c=1; echo \"\$s\" | grep -qE '__[a-z0-9_]+_chk' && f=1; done; [ \$c = 1 ] && [ \$f = 1 ]"
-}
-
 gate_32_hardening() {
-  # The daemon, its command-line client, the JNI library and the MCP server are built with the
-  # standard hardening flags. This gate reads the binaries themselves, so a flag that was
-  # dropped from a Makefile, or a toolchain that dropped it, is caught.
-  # It says nothing about the sanitizer builds: their flags differ by design.
-  if [ -n "$SAN" ] || [ "$COV" = 1 ]; then skip "the hardening gate does not apply to an instrumented build"; return; fi
-  have readelf || { skip "readelf is not installed"; return; }
-  hardening_check "fractalsqld" "$FSQLD_C" exec
-  # The linked daemon also carries the vendored core archive, which has its own canary and fortified calls, so the
-  # checks above cannot tell whether THIS repository's flags reached the daemon's own code. These read the daemon's
-  # own object files (before the link): a Makefile that dropped the flags fails here even though the core hides it.
-  hardening_objects_check "$ROOT/service/build/daemon"
-  hardening_check "fsqlctl" "$FSQLCTL" exec
-  hardening_check "libfsqld_jni.so" "$FSQLD_JNI" so
-  hardening_check "fractalsql-druid-mcp" "$ROOT/mcp/fractalsql-druid-mcp" exec
-  # The prebuilt binaries in include/ are not built here: they are reported, never failed on.
-  local plat p f
-  plat="$(host_platform)"
-  echo "    the prebuilt payloads in include/$plat (reported, not built here):"
-  for f in "$ROOT"/include/$plat/*.so; do
-    [ -f "$f" ] || continue
-    hardening_report "$(basename "$f")" "$f"
+  # The extension, the daemon, its client and the MCP server are Java: their sources load no native code and use nothing that
+  # steps outside the language's own checks. The one exception is named: the MCP server looks up the platform's signal handle
+  # (Stdio.java), without which a termination signal could not end it cleanly or reload its tokens.
+  local src
+  for src in druid-extension/src/main/java service/jvm/src/main/java service/cli/src mcp/src/main/java; do
+    check "$src loads no native code and uses no Unsafe, deep reflection or internal JDK API" bash -c "! grep -rnE 'sun\.misc|jdk\.internal|\bUnsafe\b|setAccessible|System\.load|java\.lang\.foreign|^[[:space:]]*([a-z]+ +)*native +[^;(]+\(' $src | grep -vE 'mcp/fractalsqlabs/fractalsql/mcp/Stdio\.java|/mcp/Stdio\.java:.*Class\.forName\(\"sun\.misc\.Signal'"
   done
-  # the vendored core archives are not executables; they carry no ELF program headers to read
-  for f in "$ROOT"/include/$plat/*.a; do
-    [ -f "$f" ] || continue
-    echo "    $(basename "$f"): an archive (not an ELF object with program headers)"
-  done
-}
-
-gate_33_analysis() {
-  # The static analysis of the C sources, against the accepted findings.
-  # The same work as the --analyze mode, in the default run; the mode
-  # exists for a run that only wants this.
-  if [ -n "$SAN" ] || [ "$COV" = 1 ]; then skip "the analysis gate does not apply to an instrumented build"; return; fi
-  have gcc && have clang-tidy || { skip "gcc and clang-tidy are needed for the analysis gate"; return; }
-  mode_analyze "$ART/analyze"
+  # A new function that changes state is named in two places; neither may be forgotten.
+  check "the extension's permissions and the daemon's statement check list the same state-changing functions" python3 tests/check_function_lists.py .
 }
 
 gate_35_stress() {
@@ -678,24 +586,20 @@ gate_35_stress() {
   # churn, a reload in the middle, and (with the enterprise library) the
   # audit chain -- with the answers checked, not just the absence of a
   # crash.
-  # Under a sanitizer the run is slower, so it is shorter: the point of the
-  # sanitizer run is the race reports, not the length of the run.
-  local kind secs="${FSQL_STRESS_SECONDS:-60}"
+  local secs="${FSQL_STRESS_SECONDS:-60}"
   [ -n "$SAN" ] && secs="${FSQL_STRESS_SECONDS_SAN:-25}"
-  for kind in $KINDS; do
-    daemon_conf "$D/stress.conf"
-    local ent=()
-    if [ -f "$ENTLIB" ]; then
-      rm -f "$D"/stress-ledger.dat*
-      daemon_conf "$D/stress.conf" "enterprise_lib = $ENTLIB" "enterprise_ledger_path = $D/stress-ledger.dat"
-      ent=("enterprise")
-    fi
-    if daemon_start "$kind" "$D/stress.conf" "FSQL_REASONING_HTTP_TIMEOUT_MS=10000"; then
-      check "$kind daemon: concurrent, mixed use, with the answers checked" \
-        env FSQLCTL_BIN="$FSQLCTL" python3 service/tests/stress.py "$D/d.sock" "$D/hmac.key" "${ent[@]}" "$secs"
-    else fail "$kind daemon did not start (stress)"; fi
-    daemon_stop
-  done
+  daemon_conf "$D/stress.conf"
+  local ent=()
+  if [ -f "$ENTLIB" ]; then
+    rm -f "$D"/stress-ledger.dat*
+    daemon_conf "$D/stress.conf" "enterprise_lib = $ENTLIB" "enterprise_ledger_path = $D/stress-ledger.dat"
+    ent=("enterprise")
+  fi
+  if daemon_start "$D/stress.conf" "FSQL_REASONING_HTTP_TIMEOUT_MS=10000"; then
+    check "concurrent, mixed use, with the answers checked" \
+      env FSQLCTL_BIN="$FSQLCTL" python3 service/tests/stress.py "$D/d.sock" "$D/hmac.key" "${ent[@]}" "$secs"
+  else fail "the daemon did not start (stress)"; fi
+  daemon_stop
 }
 
 gate_36_ledger_crash() {
@@ -703,48 +607,101 @@ gate_36_ledger_crash() {
   # be sound afterwards, and the acknowledged writes must still be in it.
   # The stand-in enterprise library is used, so this runs without the
   # licensed one.
-  have cc || { skip "no C compiler (the stand-in enterprise library cannot be built)"; return; }
   local iters="${FSQL_LEDGER_CRASH_ITERS:-40}" M="$D/crash-ent"
   mkdir -p "$M"
   daemon_conf "$D/crash.conf"   # this is what creates the key file the script needs
-  check "build the stand-in enterprise library" cc -shared -fPIC -O1 -o "$M/ent.so" service/tests/mock_enterprise.c
-  [ -x "$M/ent.so" ] || { fail "the stand-in enterprise library did not build"; return; }
+  check "build the stand-in enterprise library" standin_build "$M/ent.jar"
+  [ -f "$M/ent.jar" ] || { fail "the stand-in enterprise library did not build"; return; }
   local conf="$D/crash.conf" sock="$D/crash.sock"
   check "the daemon is killed while it writes: the chain stays sound" \
-    python3 service/tests/ledger_crash.py "$FSQLD_C" "$conf" "$D/hmac.key" "$M/ent.so" "$iters" "${FSQL_LEDGER_CRASH_SEED:-20261116}"
+    python3 service/tests/ledger_crash.py "$FSQLD" "$conf" "$D/hmac.key" "$M/ent.jar" "$iters" "${FSQL_LEDGER_CRASH_SEED:-20261116}"
 }
 
 gate_37_ledger_variants() {
   # The crashes gate 36 does not cover: SIGTERM, two connections appending at once, the other ledger operations
   # (flush, compact, reset) interleaved with appends, and a file-size limit that cuts a write short. The same
   # contract after the restart: the chain verifies, the acknowledged writes are in it, a new append works.
-  have cc || { skip "no C compiler (the stand-in enterprise library cannot be built)"; return; }
   local M="$D/variants-ent"
   mkdir -p "$M"
   daemon_conf "$D/variants.conf"   # this is what creates the key file the script needs
-  check "build the stand-in enterprise library" cc -shared -fPIC -O1 -o "$M/ent.so" service/tests/mock_enterprise.c
-  [ -x "$M/ent.so" ] || { fail "the stand-in enterprise library did not build"; return; }
+  check "build the stand-in enterprise library" standin_build "$M/ent.jar"
+  [ -f "$M/ent.jar" ] || { fail "the stand-in enterprise library did not build"; return; }
   check "the daemon under SIGTERM, two writers, the other ledger operations and a file-size limit: the chain stays sound" \
-    python3 service/tests/ledger_variants.py "$FSQLD_C" "$D/hmac.key" "$M/ent.so" "${FSQL_LEDGER_VARIANT_ITERS:-5}" "${FSQL_LEDGER_CRASH_SEED:-20261116}"
+    python3 service/tests/ledger_variants.py "$FSQLD" "$D/hmac.key" "$M/ent.jar" "${FSQL_LEDGER_VARIANT_ITERS:-5}" "${FSQL_LEDGER_CRASH_SEED:-20261116}"
 }
 
 gate_38_ledger_fsync() {
   # A SIGKILL does not lose the page cache, so gate 36 cannot see a missing fsync. This runs the daemon with a shim
   # that records every fsync/fdatasync, and checks that each acknowledged audit write was preceded by one.
-  have cc || { skip "no C compiler"; return; }
+  have cc || { skip "no C compiler (the fsync shim cannot be built)"; return; }
   local M="$D/fsync-ent"
   mkdir -p "$M"
   daemon_conf "$D/fsync.conf"
-  check "build the stand-in enterprise library and the fsync shim" bash -c "cc -shared -fPIC -O1 -o '$M/ent.so' service/tests/mock_enterprise.c && cc -shared -fPIC -O1 -o '$M/fsync_count.so' service/tests/fsync_count.c -ldl"
-  [ -x "$M/ent.so" ] && [ -x "$M/fsync_count.so" ] || { fail "the stand-in library or the shim did not build"; return; }
+  check "build the stand-in enterprise library" standin_build "$M/ent.jar"
+  check "build the fsync shim" cc -shared -fPIC -O1 -o "$M/fsync_count.so" service/tests/fsync_count.c -ldl
+  [ -f "$M/ent.jar" ] && [ -x "$M/fsync_count.so" ] || { fail "the stand-in library or the shim did not build"; return; }
   check "each acknowledged ledger write is synced before it is answered" \
-    python3 service/tests/ledger_fsync.py "$FSQLD_C" "$D/fsync.conf" "$D/hmac.key" "$M/ent.so" "$M/fsync_count.so" "${FSQL_LEDGER_FSYNC_CALLS:-30}"
+    python3 service/tests/ledger_fsync.py "$FSQLD" "$D/fsync.conf" "$D/hmac.key" "$M/ent.jar" "$M/fsync_count.so" "${FSQL_LEDGER_FSYNC_CALLS:-30}"
 }
 
+gate_51_secured_cluster() {
+  # Basic security on: who may call each endpoint and guarded function, signed calls in SQL, and the extension's own
+  # queries running with the caller's permissions. It starts a stack of its own and stops it. About four minutes.
+  have docker || { skip "docker is not installed"; return; }
+  [ "$NO_DOCKER" = 1 ] && { skip "--no-docker"; return; }
+  [ -x mcp/fractalsql-druid-mcp ] || { fail "build the MCP server first (gate 12)"; return; }
+  if [ "$STACK_UP" = 1 ]; then stack_down
+  elif curl -s -m 3 -o /dev/null "$DRUID_FRACTALSQL_URL/status/health"; then skip "a stack is already running; this gate starts its own"; return; fi
+  stack_prepare || return
+  local dir="$ART/secured" admin internal svc secured signing
+  mkdir -p "$dir"; admin="$(openssl rand -hex 12)"; internal="$(openssl rand -hex 12)"; signing="$(openssl rand -hex 32)"
+  sed 's/"fractalsql-druid"\]/"fractalsql-druid", "druid-basic-security"]/' docker/druid/common.runtime.properties > "$dir/common.runtime.properties"
+  cat >> "$dir/common.runtime.properties" <<PROPS
+
+druid.auth.authenticatorChain=["basic"]
+druid.auth.authenticator.basic.type=basic
+druid.auth.authenticator.basic.initialAdminPassword=$admin
+druid.auth.authenticator.basic.initialInternalClientPassword=$internal
+druid.auth.authenticator.basic.credentialsValidator.type=metadata
+druid.auth.authenticator.basic.authorizerName=basic
+druid.escalator.type=basic
+druid.escalator.internalClientUsername=druid_system
+druid.escalator.internalClientPassword=$internal
+druid.escalator.authorizerName=basic
+druid.auth.authorizers=["basic"]
+druid.auth.authorizer.basic.type=basic
+druid.auth.basic.common.pollingPeriod=5000
+druid.auth.basic.common.maxRandomDelay=1000
+druid.fractalsql.sql.signing_key={"type":"environment","variables":{"signing_key":"FSQL_SQL_SIGNING_KEY"}}
+druid.fractalsql.sql.sign_tasks=true
+PROPS
+  chmod 0644 "$dir/common.runtime.properties"
+  { echo "services:"
+    for svc in coordinator-overlord broker historical middlemanager router; do
+      printf '  %s:\n    environment:\n      FSQL_SQL_SIGNING_KEY: "%s"\n    volumes:\n      - %s:/opt/druid/conf/druid/single-server/micro-quickstart/_common/common.runtime.properties:ro\n' \
+        "$svc" "$signing" "$dir/common.runtime.properties"
+    done; } > "$dir/compose.yml"
+  secured="$COMPOSE -f $dir/compose.yml"
+  check "compose build" $NICE $secured build
+  check "compose up, with basic security" $secured up -d
+  STACK_UP=1
+  check "who may do what through the extension, SQL, native queries and the MCP server" \
+    env FSQL_SECURED_ADMIN_PASSWORD="$admin" FSQL_SECURED_SIGNING_KEY="$signing" timeout 900 python3 -I tests/druid_secured.py "$DRUID_URL" "$DRUID_FRACTALSQL_URL" \
+    http://127.0.0.1:8081 mcp/fractalsql-druid-mcp
+  [ "$KEEP" = 1 ] || stack_down
+}
+
+gate_50_mcp_socket_faults() {
+  # An LD_PRELOAD shim fails the server's socket calls one in every few: it must keep running and answer well. About a minute.
+  [ -x mcp/fractalsql-druid-mcp ] || { fail "build the MCP server first (gate 12)"; return; }
+  [ "$(uname -s)" = Linux ] && have cc || { skip "needs Linux and a C compiler for the fault shim"; return; }
+  check "MCP server under failing socket calls (EINTR, EAGAIN, ECONNRESET, EPIPE, short reads and writes, ...), over HTTP and towards Druid" \
+    python3 -I mcp/tests/mcp_syscall_faults.py mcp/fractalsql-druid-mcp
+}
 gate_39_mcp_cli() {
   # The MCP server started in every way its command line, environment and Druid connection allow (one-shot flags and
   # working directories, the lock checks, the tuning knobs, --http/--https settings, an unusable Druid): it must always end
-  # in order. Against a stand-in Druid, so no cluster is needed. About 30 s.
+  # in order. Against a stand-in Druid, so no cluster is needed. About 2 minutes.
   [ -x mcp/fractalsql-druid-mcp ] || { fail "build the MCP server first (gate 12)"; return; }
   check "MCP command line, environment and Druid settings: the server always ends in order" \
     env MCP_SERVER_EXE="$PWD/mcp/fractalsql-druid-mcp" MCP_HERE="$PWD/mcp" python3 -I mcp/tests/mcp_cli.py
@@ -754,8 +711,8 @@ gate_39_mcp_cli() {
 # Every distance, norm and dot product
 # accumulates in DOUBLE, in a fixed sequential order, with no fused
 # multiply-add and no vectorised reduction, and is returned as a double;
-# there is ONE cosine implementation in the repo
-# (service/adapter/src/fsql_precision.h), so every SQL-visible cosine agrees
+# there is ONE cosine implementation, the
+# engine's, so every SQL-visible cosine agrees
 # to the last bit. The driver (service/tests/test_precision.py) checks the
 # results against the same arithmetic in Python floats (IEEE double, no
 # FMA): bit for bit, plus the adversarial near-tie ranking, the
@@ -765,14 +722,12 @@ gate_39_mcp_cli() {
 # daemon's function bodies -- so it needs no database and no Druid.
 gate_45_precision() {
   have python3 || { skip "45 precision (no python3 on PATH)"; return; }
-  local kind
-  for kind in $KINDS; do
-    daemon_conf "$D/precision.conf"
-    if daemon_start "$kind" "$D/precision.conf"; then
-      check "$kind daemon: every SQL-visible distance is bit-identical to the sequential double reference"         python3 service/tests/test_precision.py "$D/d.sock" "$D/hmac.key"
-    else fail "$kind daemon did not start (precision)"; fi
-    daemon_stop
-  done
+  daemon_conf "$D/precision.conf"
+  if daemon_start "$D/precision.conf"; then
+    check "every SQL-visible distance is bit-identical to the sequential double reference" \
+      python3 service/tests/test_precision.py "$D/d.sock" "$D/hmac.key"
+  else fail "the daemon did not start (precision)"; fi
+  daemon_stop
 }
 
 # 46 rename: the table-free convergence function was RENAMED
@@ -783,14 +738,12 @@ gate_45_precision() {
 # fractal_search(table_name, vector_col, query, k, options_json).
 gate_46_rename() {
   have python3 || { skip "46 rename (no python3 on PATH)"; return; }
-  local kind
-  for kind in $KINDS; do
-    daemon_conf "$D/rename.conf"
-    if daemon_start "$kind" "$D/rename.conf"; then
-      check "$kind daemon: fractal_sfs_converge runs the convergence search and the old fractal_search is refused by name"         python3 service/tests/test_rename.py "$D/d.sock" "$D/hmac.key" service/protocol/functions.def
-    else fail "$kind daemon did not start (rename)"; fi
-    daemon_stop
-  done
+  daemon_conf "$D/rename.conf"
+  if daemon_start "$D/rename.conf"; then
+    check "fractal_sfs_converge runs the convergence search and the old fractal_search is refused by name" \
+      python3 service/tests/test_rename.py "$D/d.sock" "$D/hmac.key" service/protocol/functions.def
+  else fail "the daemon did not start (rename)"; fi
+  daemon_stop
 }
 
 # 47 index: the native IVF index and the indexed search. The driver
@@ -803,23 +756,19 @@ gate_46_rename() {
 # that with every cell probed the index finds the true best rows, and that
 # the exact fallback returns the exact double-precision cosines.
 #
-# The core must carry the IVF maths: when the vendored archive predates
-# it, every index operation reports "this build of fractalsql-core does
-# not carry the IVF index (rebuild the core and refresh
-# include/<platform>)" -- the documented behaviour, reported as a SKIP.
 gate_47_index() {
   have python3 || { skip "47 index (no python3 on PATH)"; return; }
   daemon_conf "$D/index.conf"
-  if daemon_start c "$D/index.conf"; then
-    check "the IVF index is built, searched and verified, and the index (not a flat scan) did the work"       python3 service/tests/test_index.py "$D/d.sock" "$D/hmac.key"
+  if daemon_start "$D/index.conf"; then
+    check "the IVF index is built, searched and verified, and the index (not a flat scan) did the work" \
+      python3 service/tests/test_index.py "$D/d.sock" "$D/hmac.key"
   else fail "the daemon did not start (index)"; fi
   daemon_stop
 }
 
 gate_48_domain_agents() {
-  # The nine domain agents the other hosts' gates cover, against the live cluster. They are the JVM
-  # daemon's -- the C daemon has no agent layer -- so the coverage runs the way a Druid deployment
-  # reaches them: over the MCP, against a cluster with the fixtures seeded. Each agent must answer
+  # The nine domain agents, against the live cluster: they run the way a Druid deployment
+  # reaches them, over the MCP, against a cluster with the fixtures seeded. Each agent must answer
   # with the key it documents, so a silently empty answer fails the gate instead of passing it.
   need_stack || { skip "no stack"; return; }
   [ -x mcp/fractalsql-druid-mcp ] || { fail "build the MCP server first (gate 12)"; return; }
@@ -842,115 +791,81 @@ gate_43_analyze_java() {
   # ~/.m2. A finding not in the baseline fails. It reads bytecode, so it does not see SQL built by concatenation and sent to
   # Druid over HTTP: that is covered by AgentFilterAndCoreTest.
   have mvn || { skip "mvn is not installed"; return; }
-  local plat; plat="$(host_platform)"
-  check "spotbugs + find-sec-bugs run over the extension" \
-    bash -c "cd druid-extension && $NICE mvn -q -Dfsql.platform=$plat -DskipTests compile com.github.spotbugs:spotbugs-maven-plugin:4.8.6.0:spotbugs -Dspotbugs.plugins=com.h3xstream.findsecbugs:findsecbugs-plugin:1.13.0 -Dspotbugs.effort=Max -Dspotbugs.threshold=Medium -Dspotbugs.xmlOutput=true"
+  mvn_check "spotbugs + find-sec-bugs run over the extension" -DskipTests compile com.github.spotbugs:spotbugs-maven-plugin:4.8.6.0:spotbugs -Dspotbugs.plugins=com.h3xstream.findsecbugs:findsecbugs-plugin:1.13.0 -Dspotbugs.effort=Max -Dspotbugs.threshold=Medium -Dspotbugs.xmlOutput=true
   check "no finding beyond the accepted ones" python3 tests/analysis/spotbugs_check.py druid-extension/target/spotbugsXml.xml tests/analysis/baseline-java.txt
 }
 
 gate_42_mcp_audit() {
-  # Security regressions in the MCP server: the vector format's dimension limit (unit probe on src/db.h), the numeric
-  # bound and the endless Druid answer (stdio, against the stand-in), . The HTTP transport's own findings (origin check,
+  # Security regressions in the MCP server: the vector format's dimension limit (VectorProbe), the numeric
+  # bound and the endless Druid answer (stdio, against the stand-in). The HTTP transport's own findings (origin check,
   # repeated headers, context cap, cancel bookkeeping, /readyz caching) are in mcp_http_edges.py's audit_regressions, run by the
   # MCP-over-HTTP gate. About 15 s.
   [ -x mcp/fractalsql-druid-mcp ] || { fail "build the MCP server first (gate 12)"; return; }
-  have g++ || { skip "g++ is needed for the vecform probe"; return; }
-  mkdir -p "$D"
-  g++ -std=c++17 -O1 -Wall -Wextra -I mcp/src mcp/tests/vecform_probe.cpp -o "$D/vecform_probe" -lssl -lcrypto -lpthread 2>"$D/vecform.build" \
-    || { fail "the vecform probe did not build"; cat "$D/vecform.build"; return; }
-  check "the vector format refuses a vector over its 16-bit dimension" "$D/vecform_probe"
+  check "the vector format refuses a vector over its 16-bit dimension" $NICE make -C mcp probe
   check "the MCP server holds the numeric-bound and Druid-response limits" python3 -I mcp/tests/mcp_audit_limits.py "$PWD/mcp/fractalsql-druid-mcp"
+  check "MCP: unadmitted requests hold nothing, cancels and resources stay with their credential" \
+    python3 -I mcp/tests/mcp_audit_access.py "$PWD/mcp/fractalsql-druid-mcp"
 }
 
-gate_40_jni_sanitizers() {
-  # The JNI shim built with AddressSanitizer and with UndefinedBehaviorSanitizer (a test build in a scratch directory;
-  # the packaged shim is not touched), with the extension's native tests run against it. What this covers: the shim's own
-  # code and the buffers it allocates. What it cannot see: the vendored core is not instrumented, and a read by the core
-  # of a Java array is not a read the sanitizer tracks, so the length checks in the shim are guarded by NativeBoundsTest
-  # (gate 11 runs it too), not by this cell.
-  if ! have mvn || ! have cc; then skip "mvn and cc are needed for the JNI sanitizer cell"; return; fi
-  local plat; plat="$(host_platform)"
-  case "$plat" in linux-*) ;; *) skip "the JNI sanitizer cell is Linux only"; return;; esac
-  local san rt out
-  for san in address undefined; do
-    out="$D/jni-$san"; mkdir -p "$out"
-    case "$san" in address) rt="$(cc -print-file-name=libasan.so)";; undefined) rt="$(cc -print-file-name=libubsan.so)";; esac
-    [ -f "$rt" ] || { skip "no $san runtime for the JNI cell ($rt)"; continue; }
-    check "build the JNI shim with -fsanitize=$san" env FSQL_JNI_SAN="$san" FSQL_JNI_OUT="$out" sh druid-extension/src/main/native/build-native-linux.sh "$plat"
-    check "the extension's native tests under $san" bash -c "cd druid-extension && LD_PRELOAD='$rt' ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 $NICE mvn -q test -Dtest='NativeBoundsTest,NativeBridgeTest,FractalExprSweepTest' -Dfsql.platform=$plat -DargLine='-Dfsql.native.path=$out'"
-  done
+gate_40_core_bounds() {
+  # The extension's calls into the engine must refuse lengths and counts that disagree with their arrays (NaN or null)
+  # instead of reading past them, and must agree with the registry on every function id. Run with the verifier and
+  # assertions on, interpreted, so nothing the compiler elides hides a fault.
+  have mvn || { skip "mvn is not installed"; return; }
+  mvn_check "the extension's refusal and dispatch tests, interpreted" test -Dtest=CoreBoundsTest,CoreBridgeTest,FractalFnTest,FractalExprSweepTest -Dsurefire.failIfNoSpecifiedTests=true "-DargLine=-Xint -ea -Xverify:all"
 }
 
 gate_34_rss_growth() {
   # A daemon that runs for months must not grow. The same call mix is run
   # in a loop and the daemon's resident size is sampled after every pass;
-  # the first two passes are warm-up and are not counted, and the growth
-  # across the rest must stay under the bound.
+  # the warm-up passes are not counted, and the growth across the rest must
+  # stay under the bound, FSQL_RSS_GROWTH_KB (kilobytes, default 2048).
   #
-  # The bound is FSQL_RSS_GROWTH_KB (kilobytes, default 512 for the C daemon)
-  # and FSQL_RSS_GROWTH_KB_JVM (default 2048 for the JVM daemon, whose heap
-  # moves in larger steps). The C daemon's observed growth after the warm-up
-  # is 0 kB (it settles on a plateau within the first passes), so 512 kB is
-  # headroom for a busy machine; over the ten counted passes of 740 calls it
-  # still catches a leak of roughly 70 bytes per call that touches its memory.
-  # The JVM daemon's heap is reported too; the assertion is on the process's
-  # resident size.
-  local passes warm bound kind i rss first last
-  for kind in $KINDS; do
-    daemon_conf "$D/rss.conf"
-    # The JVM daemon is given a bounded heap, so that what the check
-    # measures is the daemon's own growth and not the JVM deciding how
-    # much heap to keep.
-    local jopt=()
-    [ "$kind" = jvm ] && jopt=("JAVA_TOOL_OPTIONS=-Xmx96m -Xms32m")
-    if ! daemon_start "$kind" "$D/rss.conf" "${jopt[@]}"; then fail "$kind daemon did not start (resident size)"; continue; fi
-    bound="${FSQL_RSS_GROWTH_KB:-512}"; passes="${FSQL_RSS_PASSES:-12}"; warm=3
-    # The JVM daemon's resident size is flat for the first eleven passes and then steps up by about 40 MB at the twelfth
-    # (the JIT compiler tiers up the hot methods; the step is at the same pass on every run) and stays flat afterwards
-    # (0.5 MB over the next eighteen). Warming it up for fifteen passes puts the step before the measurement.
-    if [ "$kind" = jvm ]; then bound="${FSQL_RSS_GROWTH_KB_JVM:-2048}"; passes="${FSQL_RSS_PASSES_JVM:-30}"; warm=16; fi
-    first=0; last=0; local samples="" heap=""
-    local mixrc=0
-    for i in $(seq 1 "$passes"); do
-      python3 service/tests/rss_mix.py "$D/d.sock" "$D/hmac.key" >"$D/rss-mix.out" 2>&1 || mixrc=$?
-      rss="$(awk '/^VmRSS:/{print $2}' "/proc/$DPID/status" 2>/dev/null)"
-      [ -z "$rss" ] && break
-      samples="$samples $rss"
-      if [ "$i" = "$warm" ]; then first="$rss"; fi
-      last="$rss"
-    done
-    # The JVM daemon's heap, while it is still running: the assertion
-    # below is on the process's resident size, but the heap is what
-    # explains it.
-    if [ "$kind" = jvm ] && have jcmd; then
-      heap="$(jcmd "$DPID" GC.heap_info 2>/dev/null | tr '\n' ' ' | cut -c1-200)"
-    fi
-    daemon_stop
-    if [ "$mixrc" -ne 0 ]; then
-      fail "$kind daemon: the call mix did not run (the measurement would be meaningless)"
-      sed 's/^/      /' "$D/rss-mix.out" | tail -5
-      continue
-    fi
-    if [ -z "$first" ]; then fail "$kind daemon: the resident size could not be sampled"; continue; fi
-    # The mix must have DONE its calls: a mix that exits 0 having made none (or having had every call refused) measures the
-    # absence of work, and a flat resident size then proves nothing.
-    local mixcalls mixerrs
-    mixcalls="$(sed -n 's/^\([0-9][0-9]*\) call(s), .*/\1/p' "$D/rss-mix.out" | tail -1)"
-    mixerrs="$(sed -n 's/^[0-9][0-9]* call(s), \([0-9][0-9]*\) error(s)/\1/p' "$D/rss-mix.out" | tail -1)"
-    echo "    $kind daemon: the last pass made ${mixcalls:-0} call(s), ${mixerrs:-?} error(s)"
-    if [ "${mixcalls:-0}" -lt 100 ] || [ "${mixerrs:-1}" -ne 0 ]; then
-      fail "$kind daemon: the call mix did not do its work (${mixcalls:-0} call(s), ${mixerrs:-?} error(s))"
-      continue
-    fi
-    echo "    $kind daemon resident size after each pass (kB):$samples"
-    [ -n "$heap" ] && echo "    $kind daemon heap (jcmd): $heap"
-    echo "    $kind daemon: growth after the warm-up: $((last - first)) kB (the bound is $bound kB)"
-    if [ "$((last - first))" -gt "$bound" ]; then
-      fail "$kind daemon: the resident size grew by $((last - first)) kB over the passes (the bound is $bound kB)"
-    else
-      pass "$kind daemon: the resident size does not grow over the passes"
-    fi
+  # The daemon is given a heap of fixed size, committed at the start, and few
+  # allocator arenas, so that what the check measures is the daemon's own
+  # growth and not the JVM or the C library deciding how much memory to keep.
+  # While the JIT compiler is still tiering up the hot methods the resident
+  # size moves in steps of several megabytes; it has settled by pass fifty or
+  # so and the warm-up runs past that.
+  local passes="${FSQL_RSS_PASSES:-85}" warm="${FSQL_RSS_WARMUP:-60}" bound="${FSQL_RSS_GROWTH_KB:-2048}" i rss first=0 last=0 samples="" heap="" mixrc=0
+  daemon_conf "$D/rss.conf"
+  if ! daemon_start "$D/rss.conf" "JAVA_TOOL_OPTIONS=-Xmx96m -Xms96m -XX:+AlwaysPreTouch -XX:+UseSerialGC" "MALLOC_ARENA_MAX=2"; then fail "the daemon did not start (resident size)"; return; fi
+  for i in $(seq 1 "$passes"); do
+    python3 service/tests/rss_mix.py "$D/d.sock" "$D/hmac.key" >"$D/rss-mix.out" 2>&1 || mixrc=$?
+    rss="$(awk '/^VmRSS:/{print $2}' "/proc/$DPID/status" 2>/dev/null)"
+    [ -z "$rss" ] && break
+    samples="$samples $rss"
+    if [ "$i" = "$warm" ]; then first="$rss"; fi
+    last="$rss"
   done
+  # The heap, while the daemon is still running: the assertion below is on the process's resident size, but the heap is what
+  # explains it.
+  have jcmd && heap="$(jcmd "$DPID" GC.heap_info 2>/dev/null | tr '\n' ' ' | cut -c1-200)"
+  daemon_stop
+  if [ "$mixrc" -ne 0 ]; then
+    fail "the call mix did not run (the measurement would be meaningless)"
+    sed 's/^/      /' "$D/rss-mix.out" | tail -5
+    return
+  fi
+  if [ "$first" = 0 ]; then fail "the resident size could not be sampled"; return; fi
+  # The mix must have DONE its calls: a mix that exits 0 having made none (or having had every call refused) measures the
+  # absence of work, and a flat resident size then proves nothing.
+  local mixcalls mixerrs
+  mixcalls="$(sed -n 's/^\([0-9][0-9]*\) call(s), .*/\1/p' "$D/rss-mix.out" | tail -1)"
+  mixerrs="$(sed -n 's/^[0-9][0-9]* call(s), \([0-9][0-9]*\) error(s)/\1/p' "$D/rss-mix.out" | tail -1)"
+  echo "    the last pass made ${mixcalls:-0} call(s), ${mixerrs:-?} error(s)"
+  if [ "${mixcalls:-0}" -lt 100 ] || [ "${mixerrs:-1}" -ne 0 ]; then
+    fail "the call mix did not do its work (${mixcalls:-0} call(s), ${mixerrs:-?} error(s))"
+    return
+  fi
+  echo "    resident size after each pass (kB):$samples"
+  [ -n "$heap" ] && echo "    heap (jcmd): $heap"
+  echo "    growth after the warm-up: $((last - first)) kB (the bound is $bound kB)"
+  if [ "$((last - first))" -gt "$bound" ]; then
+    fail "the resident size grew by $((last - first)) kB over the passes (the bound is $bound kB)"
+  else
+    pass "the resident size does not grow over the passes"
+  fi
 }
 
 
@@ -983,12 +898,22 @@ stack_ready() {
   return 1
 }
 
+# The daemon's container is marked healthy by its own health check, which runs every 15s: the cluster can
+# be answering before that has happened, so the wait is for the mark rather than a single look.
+stack_daemon_healthy() {
+  for _ in $(seq 1 90); do
+    $COMPOSE ps fractalsqld | grep -q healthy && return 0
+    sleep 2
+  done
+  return 1
+}
+
 gate_16_think() {
-  # Reasoning effort: each setting of think / think_provider, checked against the request the provider receives, for both daemons.
+  # Reasoning effort: each setting of think / think_provider, checked against the request the provider receives.
   # The settings are daemon config keys, so each variant is a daemon start.
   mock_start || { fail "mock provider did not start"; return; }
-  local kind v lines
-  for kind in $KINDS; do for v in unset none medium off ollama anthropic vllm grok; do
+  local v lines
+  for v in unset none medium off ollama anthropic vllm grok; do
     case "$v" in
       unset)     lines=();;
       none)      lines=("think = none");;
@@ -1001,82 +926,71 @@ gate_16_think() {
     esac
     daemon_conf "$D/think.conf" "${lines[@]}"
     : > "$ART/mock.log"
-    if daemon_start "$kind" "$D/think.conf"; then
-      check "$kind daemon, think $v" python3 service/tests/think.py "$D/d.sock" "$D/hmac.key" "$ART/mock.log" "$v"
-    else fail "$kind daemon did not start (think $v)"; fi
+    if daemon_start "$D/think.conf"; then
+      check "think $v" python3 service/tests/think.py "$D/d.sock" "$D/hmac.key" "$ART/mock.log" "$v"
+    else fail "the daemon did not start (think $v)"; fi
     daemon_stop
-  done; done
+  done
   # a bad value is refused at start, and a reload applies a new one
   daemon_conf "$D/think-bad.conf" "think_num_ctx = -5"
-  expect_fail "a negative think_num_ctx is refused at start" timeout 5 "$FSQLD_C" -c "$D/think-bad.conf"
+  expect_fail "a negative think_num_ctx is refused at start" timeout 5 "$FSQLD" -c "$D/think-bad.conf"
   mock_stop
 }
 
 gate_17_calls_all() {
-  # Every function in the registry, with ordinary and junk arguments, on both daemons: errors are fine, a crash is not.
+  # Every function in the registry, with ordinary and junk arguments, then a corpus of odd calls: errors are fine, a crash is not.
   mock_start || { fail "mock provider did not start"; return; }
-  local kind
-  for kind in $KINDS; do
-    daemon_conf "$D/calls.conf"
-    if daemon_start "$kind" "$D/calls.conf" "FSQL_REASONING_HTTP_TIMEOUT_MS=5000"; then
-      check "$kind daemon: every registry function survives ordinary and junk arguments" python3 service/tests/calls_all.py "$D/d.sock" "$D/hmac.key" service/protocol/functions.def
-    else fail "$kind daemon did not start"; fi
-    daemon_stop
-  done
+  daemon_conf "$D/calls.conf"
+  if daemon_start "$D/calls.conf" "FSQL_REASONING_HTTP_TIMEOUT_MS=5000"; then
+    check "every registry function survives ordinary and junk arguments" python3 service/tests/calls_all.py "$D/d.sock" "$D/hmac.key" service/protocol/functions.def
+    check "the call corpus, replayed through the daemon" python3 service/tests/fuzz_corpus_replay.py "$D/d.sock" "$D/hmac.key" tests/fuzz/corpus_udf
+  else fail "the daemon did not start"; fi
+  daemon_stop
   mock_stop
 }
 
+# A daemon given an odd configuration must come up, or refuse without an uncaught exception.
+starts_or_refuses() { # starts_or_refuses LABEL CONF
+  if daemon_start "$2"; then pass "$1: the daemon starts"
+  else
+    local rc=0; wait "$DPID" 2>/dev/null; rc=$?; DPID=""
+    if [ "$rc" -lt 128 ] && ! uncaught "$D/daemon.log"; then pass "$1: the daemon refuses, without a crash"
+    else fail "$1: the daemon crashed (status $rc)"; head -20 "$D/daemon.log" | sed 's/^/      /'; : > "$D/daemon.log"; fi
+  fi
+  daemon_stop
+}
+
 gate_18_workout() {
-  # Every function used the way its documentation says, on both daemons: the working paths, not only the refusals. The enterprise
+  # Every function used the way its documentation says: the working paths, not only the refusals. The enterprise
   # library, when it is here, is loaded for the second half, with each audit-redaction mode in turn.
   #
-  # The systematic sweep (workout.py's FSQL_WORKOUT_SWEEP) is off by default: measured uninstrumented, it adds about 200 s to this
-  # gate and raises branch coverage by about 1.3 points. Its value is finding memory errors, so it runs under the sanitizers
-  # (--asan, --ubsan), where the run is already slow and the extra coverage is what the sanitizer needs to see. The cap is the
-  # number of calls of the same shape the sweep makes; 2 is enough to reach every boundary of every shape without the gate
-  # running for ten minutes.
-  local sweep=""
-  case "$SAN" in asan|ubsan) sweep="FSQL_WORKOUT_SWEEP=${FSQL_WORKOUT_SWEEP:-1}";; esac
+  # The systematic sweep (workout.py's FSQL_WORKOUT_SWEEP) adds minutes to the gate, so it is off unless asked for.
   mock_start || { fail "mock provider did not start"; return; }
-  local kind mode mut emut
-  for kind in $KINDS; do
-    mut="${FSQL_WORKOUT_MUTATIONS:-30}"; [ "$kind" = jvm ] && mut="${FSQL_WORKOUT_MUTATIONS_JVM:-8}"   # the JVM daemon is slower per call; its adapter is the same C code
-    # The enterprise phase runs the same mutation count as the main workout unless FSQL_WORKOUT_MUTATIONS_ENTERPRISE says
-    # otherwise: every acknowledged audit write fsyncs, so on a filesystem where fsync is slow, lower it here (not in the default).
-    emut="${FSQL_WORKOUT_MUTATIONS_ENTERPRISE:-$mut}"
-    daemon_conf "$D/work.conf"
-    if daemon_start "$kind" "$D/work.conf" "FSQL_REASONING_HTTP_TIMEOUT_MS=5000"; then
-      check "$kind daemon: the registry, used as documented" env FSQL_WORKOUT_MUTATIONS=$mut $sweep python3 service/tests/workout.py "$D/d.sock" "$D/hmac.key"
-      # The fuzz corpus, replayed through the live daemon: the in-process
-      # harness sees one call per input, and this sees the state the daemon
-      # keeps between them. It runs under the sanitizers, where the sweep
-      # runs too.
-      if [ -n "$sweep" ]; then
-        check "$kind daemon: the fuzz corpus, replayed through the daemon" python3 service/tests/fuzz_corpus_replay.py "$D/d.sock" "$D/hmac.key" tests/fuzz/corpus_svc_udf
-      fi
-    else fail "$kind daemon did not start (workout)"; fi
-    daemon_stop
-    [ -f "$ENTLIB" ] || continue
+  local mode mut="${FSQL_WORKOUT_MUTATIONS:-8}" emut
+  # The enterprise phase runs the same mutation count as the main workout unless FSQL_WORKOUT_MUTATIONS_ENTERPRISE says
+  # otherwise: every acknowledged audit write fsyncs, so on a filesystem where fsync is slow, lower it here.
+  emut="${FSQL_WORKOUT_MUTATIONS_ENTERPRISE:-$mut}"
+  daemon_conf "$D/work.conf"
+  if daemon_start "$D/work.conf" "FSQL_REASONING_HTTP_TIMEOUT_MS=5000"; then
+    check "the registry, used as documented" env FSQL_WORKOUT_MUTATIONS=$mut python3 service/tests/workout.py "$D/d.sock" "$D/hmac.key"
+  else fail "the daemon did not start (workout)"; fi
+  daemon_stop
+  if [ -f "$ENTLIB" ]; then
     for mode in none hash truncate; do
       daemon_conf "$D/work-e.conf" "enterprise_lib = $ENTLIB" "enterprise_ledger_path = $D/work-ledger.dat"
       rm -f "$D"/work-ledger.dat*
-      if daemon_start "$kind" "$D/work-e.conf" "FSQL_REASONING_HTTP_TIMEOUT_MS=5000" "FSQL_AUDIT_REDACT=$mode"; then
-        # The enterprise phase's mutations are the expensive ones: every
-        # acknowledged audit write fsyncs, so this phase's wall clock is
-        # set by its mutation count. The argument fuzzing is the first
-        # workout's job; this one checks that the ledger and the audit
-        # trail work.
-        check "$kind daemon, enterprise, audit redaction $mode: ledger and audit work" env FSQL_WORKOUT_MUTATIONS="$emut" python3 service/tests/workout.py "$D/d.sock" "$D/hmac.key" enterprise
-      else fail "$kind daemon did not start (workout, enterprise, $mode)"; fi
+      if daemon_start "$D/work-e.conf" "FSQL_REASONING_HTTP_TIMEOUT_MS=5000" "FSQL_AUDIT_REDACT=$mode"; then
+        check "enterprise, audit redaction $mode: ledger and audit work" env FSQL_WORKOUT_MUTATIONS="$emut" python3 service/tests/workout.py "$D/d.sock" "$D/hmac.key" enterprise
+      else fail "the daemon did not start (workout, enterprise, $mode)"; fi
       daemon_stop
     done
-  done
+  fi
   # configuration files and boot environments of every odd kind: a daemon refuses what it must and never crashes
   local n=0 line
   while IFS= read -r line; do
     n=$((n+1)); daemon_conf "$D/cfg-$n.conf"
     printf '%b\n' "$line" >> "$D/cfg-$n.conf"
-    check "config variant $n: the daemon starts or refuses, without a crash" bash -c "timeout 0.8 '$FSQLD_C' -c '$D/cfg-$n.conf' >'$D/cfg-$n.log' 2>&1; rc=\$?; [ \$rc -ne 134 ] && [ \$rc -ne 139 ] && [ \$rc -ne 136 ]"
+    starts_or_refuses "config variant $n" "$D/cfg-$n.conf"
   done <<'CFG'
 # only a comment
    indented = 1
@@ -1099,13 +1013,13 @@ think_native_url = not a url
 think_native_url = http://127.0.0.1:1/x
 think_num_ctx = 0
 think_num_ctx = 99999999999
-reasoning_plugin = /nonexistent/plugin.so
-reasoning_plugin = ../x.so
+reasoning_plugin = /nonexistent/plugin.jar
+reasoning_plugin = ../x.jar
 reasoning_plugin =
 reasoning_url = ftp://x
 reasoning_allow_plaintext = maybe
 embed_url = http://127.0.0.1:1/e
-enterprise_lib = /nonexistent/e.so
+enterprise_lib = /nonexistent/e.jar
 enterprise_ledger_path = relative/path
 enterprise_ledger_path = /nonexistent-dir/l.dat
 unknown_key = 1
@@ -1123,24 +1037,24 @@ CFG
            "FRACTALSQL_TEXT_TO_SQL_MAX_ATTEMPTS=5" "FRACTALSQL_TEXT_TO_SQL_MAX_ATTEMPTS=0" "FRACTALSQL_TEXT_TO_SQL_MAX_ATTEMPTS=abc" \
            "FRACTALSQL_TEXT_TO_SQL_USE_REVIEW=1" "FRACTALSQL_TEXT_TO_SQL_USE_REVIEW=false" "FRACTALSQL_TEXT_TO_SQL_USE_REVIEW=maybe"; do
     daemon_conf "$D/env.conf"
-    if daemon_start c "$D/env.conf" "$e"; then
+    if daemon_start "$D/env.conf" "$e"; then
       ctl call fractal_t2s_config >/dev/null 2>&1; ctl call fractal_t2s_check_allowlist "s:INSERT INTO t VALUES (1)" >/dev/null 2>&1
       check "boot environment $e: the daemon answers" ctl ping
     else fail "daemon did not start ($e)"; fi
     daemon_stop
   done
   # a ledger damaged the way a crash or a bad disk would: the daemon starts, says what is wrong, and never crashes
-  if [ -f "$ENTLIB" ]; then
+  if ent_resolve; then
     local v
     for v in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do
-      daemon_conf "$D/dmg.conf" "enterprise_lib = $ENTLIB" "enterprise_ledger_path = $D/dmg-ledger.dat"
+      daemon_conf "$D/dmg.conf" "enterprise_lib = $ENT_USE" ${ENT_CONF:+"$ENT_CONF"} "enterprise_ledger_path = $D/dmg-ledger.dat"
       rm -f "$D"/dmg-ledger.dat*
-      daemon_start c "$D/dmg.conf" || { fail "daemon did not start (ledger damage $v: fresh)"; continue; }
+      daemon_start "$D/dmg.conf" || { fail "daemon did not start (ledger damage $v: fresh)"; continue; }
       local i; for i in 1 2 3 4 5; do ctl call fractal_audit_log s:damage "s:{\"i\":$i}" i:1 s:ci >/dev/null 2>&1; done
       ctl call fractal_ledger_flush i:1 >/dev/null 2>&1
       daemon_stop
       python3 service/tests/ledger_damage.py "$D/dmg-ledger.dat" "$v"
-      if daemon_start c "$D/dmg.conf"; then
+      if daemon_start "$D/dmg.conf"; then
         ctl call fractal_ledger_verify i:1 >/dev/null 2>&1; ctl call fractal_ledger_truth_count i:1 >/dev/null 2>&1
         ctl call fractal_audit_log s:after s:'{"n":1}' i:1 s:ci >/dev/null 2>&1; ctl call fractal_ledger_flush i:1 >/dev/null 2>&1
         ctl call fractal_ledger_load i:1 >/dev/null 2>&1; ctl call fractal_ledger_compact i:1 >/dev/null 2>&1
@@ -1153,82 +1067,59 @@ CFG
 }
 
 gate_19_oom() {
-  # Allocation failures at random while the registry is used: errors are fine, a crash or a wedged daemon is not. The C daemon only
-  # (a JVM has its own memory discipline), and not under a sanitizer or valgrind, which interpose on malloc themselves.
-  [ -n "$SAN" ] || [ -n "$VG" ] && { skip "allocation-failure injection does not mix with a sanitizer or valgrind"; return; }
-  have gcc || { skip "gcc is not installed"; return; }
-  mkdir -p "$D"
-  gcc -shared -fPIC -O1 -o "$D/oom.so" service/tests/oom_preload.c -ldl 2>"$D/oom.build" || { fail "the allocation-failure shim did not build"; cat "$D/oom.build"; return; }
+  # A heap far too small for what is asked of it, while the registry is used: errors are fine, a dead or wedged daemon is not.
   mock_start || { fail "mock provider did not start"; return; }
-  local seed ent
+  local heap ent
+  OOM_EXPECTED=1
   for ent in "" "$ENTLIB"; do
     [ -n "$ent" ] && ! [ -f "$ent" ] && continue
-    for seed in 1 2 3; do
+    for heap in 48m; do
       if [ -n "$ent" ]; then daemon_conf "$D/oom.conf" "enterprise_lib = $ent" "enterprise_ledger_path = $D/oom-ledger.dat"; rm -f "$D"/oom-ledger.dat*
       else daemon_conf "$D/oom.conf"; fi
-      if daemon_start c "$D/oom.conf" "LD_PRELOAD=$D/oom.so" "FSQL_OOM_SEED=$seed" "FSQL_OOM_PERMILLE=8" "FSQL_OOM_AFTER=3000" "FSQL_REASONING_HTTP_TIMEOUT_MS=3000"; then
+      if daemon_start "$D/oom.conf" "FSQLD_JAVA_OPTS=$DAEMON_JAVA_OPTS -Xmx$heap" "FSQL_REASONING_HTTP_TIMEOUT_MS=3000"; then
+        check "heap $heap${ent:+, enterprise}: requests it cannot hold, and it answers afterwards" timeout 120 python3 service/tests/heap_pressure.py "$D/d.sock" "$D/hmac.key" 20
         FSQL_OOM=1 timeout 240 python3 service/tests/workout.py "$D/d.sock" "$D/hmac.key" ${ent:+enterprise} >"$D/oom.out" 2>&1
-        kill -USR2 "$DPID" 2>/dev/null; sleep 0.5
-        check "allocation failures, seed $seed${ent:+, enterprise}: the daemon survives and answers afterwards" ctl ping
-      else fail "daemon did not start (allocation failures, seed $seed)"; fi
+        check "heap $heap${ent:+, enterprise}: the daemon survives the registry and answers" ctl ping
+      else fail "daemon did not start (heap $heap)"; fi
       daemon_stop
     done
   done
+  OOM_EXPECTED=""
   mock_stop
 }
 
-gate_44_jni_tsan() {
-  # The JNI shim built with ThreadSanitizer and driven from eight threads (tests/tsan/ShimStress.java). On demand (--gate 44): a JVM under
-  # TSan needs the fixed address layout (setarch -R, with LD_PRELOAD set inside it), -Xint -Xrs and a serial GC, and runs slowly.
-  # Only the shim is instrumented; the vendored core is not, so a race inside the core is not seen. A TSan report fails the gate.
-  have java && have javac && have mvn && have cc || { skip "java, javac, mvn and cc are needed"; return; }
-  local plat; plat="$(host_platform)"
-  case "$plat" in linux-*) ;; *) skip "the JNI TSan cell is Linux only"; return;; esac
-  have setarch || { skip "setarch is needed for the fixed address layout"; return; }
-  local rt out="$D/jni-thread" cls="$D/jni-thread-classes"
-  rt="$(cc -print-file-name=libtsan.so)"; [ -f "$rt" ] || { skip "no TSan runtime ($rt)"; return; }
-  mkdir -p "$out" "$cls"
-  check "build the JNI shim with -fsanitize=thread" env FSQL_JNI_SAN=thread FSQL_JNI_OUT="$out" sh druid-extension/src/main/native/build-native-linux.sh "$plat"
-  check "compile the extension classes" bash -c "cd druid-extension && $NICE mvn -q -o -Dfsql.platform=$plat -DskipTests compile"
-  check "compile the stress driver" javac -cp druid-extension/target/classes -d "$cls" tests/tsan/ShimStress.java
-  local log="$D/jni-tsan.log"
-  setarch "$(uname -m)" -R env LD_PRELOAD="$rt" TSAN_OPTIONS="halt_on_error=0:report_signal_unsafe=0:ignore_noninstrumented_modules=1" \
-    timeout 600 java -Xint -Xrs -XX:+UseSerialGC -Dfsql.native.path="$out" -cp "druid-extension/target/classes:$cls" ShimStress >"$log" 2>&1
-  if grep -q "shim stress done" "$log" && ! grep -q "WARNING: ThreadSanitizer" "$log"; then pass "the shim under ThreadSanitizer, eight threads: no data race reported"
-  else grep -E "WARNING: ThreadSanitizer|FATAL" "$log" | head -5; fail "the TSan run did not finish clean (see $log)"; fi
+gate_44_core_stress() {
+  # Eight threads drive the numbered functions, searches and the node's shared diversify context; every answer must
+  # equal the single-threaded one. A longer run of the test that gate 11 runs briefly.
+  have mvn || { skip "mvn is not installed"; return; }
+  mvn_check "eight threads, every answer as one thread gives it" test -Dtest=CoreStressTest -Dsurefire.failIfNoSpecifiedTests=true -Dfsql.stress.rounds=${FSQL_STRESS_ROUNDS:-300}
 }
 
 gate_41_frame_auth() {
-  # Authenticating a frame allocates nothing: with the allocation of one chosen size failed
-  # deterministically (the size the daemon once allocated for it), a forged all-zero-tag frame is still refused.
-  # And a key shorter than 16 bytes is not accepted at start-up. The C daemon only (an LD_PRELOAD shim; the JVM daemon's
-  # key check is in its self-test).
-  [ -n "$SAN" ] || [ -n "$VG" ] && { skip "allocation-failure injection does not mix with a sanitizer or valgrind"; return; }
-  have gcc || { skip "gcc is not installed"; return; }
-  [ "$(uname -s)" = Linux ] || { skip "frame_auth needs LD_PRELOAD and /proc (Linux only)"; return; }
-  mkdir -p "$D"
-  gcc -shared -fPIC -O1 -o "$D/failsize.so" service/tests/fail_size_preload.c -ldl 2>"$D/failsize.build" || { fail "the failure shim did not build"; cat "$D/failsize.build"; return; }
+  # A forged frame is refused and a genuine one answered, a payload that is only declared is not held for a peer that has not
+  # authenticated, and a key shorter than 16 bytes is not accepted at start-up.
   mock_start || { fail "mock provider did not start"; return; }
   daemon_conf "$D/auth.conf"
-  if daemon_start c "$D/auth.conf" "LD_PRELOAD=$D/failsize.so" "FSQL_FAIL_SIZE=$((32 + 777))"; then
-    check "frame authentication: a forged frame is refused, a genuine one answered, with the old tag buffer size failing" python3 service/tests/mac_failure.py "$D/d.sock" "$D/hmac.key" 777
-    check "a declared-but-unsent payload is not allocated before authentication" python3 service/tests/preauth_memory.py "$D/d.sock" "$DPID"
+  if daemon_start "$D/auth.conf"; then
+    check "frame authentication: a forged frame is refused, a genuine one answered" python3 service/tests/mac_failure.py "$D/d.sock" "$D/hmac.key" 777
+    if [ "$(uname -s)" = Linux ]; then
+      check "a declared-but-unsent payload is not allocated before authentication" python3 service/tests/preauth_memory.py "$D/d.sock" "$DPID"
+    else skip "the pre-authentication memory check reads /proc (Linux only)"; fi
   else fail "daemon did not start (frame authentication)"; fi
   daemon_stop
-  local hex n
+  local hex
   cp "$D/hmac.key" "$D/hmac.key.keep"
   for hex in 00 0011223344556677 00112233445566778899aabbccddee; do
     printf '%s\n' "$hex" > "$D/hmac.key"
-    if daemon_start c "$D/auth.conf"; then fail "a ${#hex}-hex-digit key was accepted"; daemon_stop
-    else pass "a $((${#hex} / 2))-byte key is refused at start-up"; fi
+    if daemon_start "$D/auth.conf"; then fail "a ${#hex}-hex-digit key was accepted"; daemon_stop
+    else pass "a $((${#hex} / 2))-byte key is refused at start-up"; DPID=""; fi
   done
   cp "$D/hmac.key.keep" "$D/hmac.key"; rm -f "$D/hmac.key.keep"
   mock_stop
 }
 
-gate_20_stack_up() {
-  have docker || { skip "docker is not installed"; return; }
-  [ "$NO_DOCKER" = 1 ] && { skip "--no-docker"; return; }
+# What a stack needs before it starts: the daemon's environment and the extension's jar in the image's build context.
+stack_prepare() {
   export FSQL_HMAC_KEY="${FSQL_HMAC_KEY:-$(openssl rand -hex 32)}"
   if [ -z "$LLM_URL" ]; then
     export FSQLD_REASONING_URL="http://mock-llm:18765/v1/chat/completions"
@@ -1241,18 +1132,24 @@ gate_20_stack_up() {
   fi
   export FSQLD_REASONING_ALLOW_PLAINTEXT=true
   mkdir -p docker/druid/extensions/fractalsql-druid
-  cp druid-extension/target/fractalsql-druid-*.jar docker/druid/extensions/fractalsql-druid/fractalsql-druid.jar 2>/dev/null || { fail "build the extension first (gate 11)"; return; }
+  cp druid-extension/target/fractalsql-druid-*.jar docker/druid/extensions/fractalsql-druid/fractalsql-druid.jar 2>/dev/null || { fail "build the extension first (gate 11)"; return 1; }
   # earlier gates set umask 077 (the daemon's key and config are private); the Druid container's user must still be able to read the jar
   chmod 0755 docker/druid/extensions docker/druid/extensions/fractalsql-druid; chmod 0644 docker/druid/extensions/fractalsql-druid/fractalsql-druid.jar
   # The compose file pins container names, so a stack from another project name (a demo left running) would collide and the gates
   # would silently talk to it. Stop here and say so.
   other="$(docker ps -a --format '{{.Names}} {{.Label "com.docker.compose.project"}}' 2>/dev/null | awk '$1 ~ /^fractalsql-druid-/ && $2 != "fsqld-test" {print $1}' | tr '\n' ' ')"
-  if [ -n "$other" ]; then fail "containers from another stack are using this stack's names ($other); run 'docker compose -p <project> down -v' for it first"; return; fi
-  check "compose build" $NICE $COMPOSE build
+  if [ -n "$other" ]; then fail "containers from another stack are using this stack's names ($other); run 'docker compose -p <project> down -v' for it first"; return 1; fi
+}
+
+gate_20_stack_up() {
+  have docker || { skip "docker is not installed"; return; }
+  [ "$NO_DOCKER" = 1 ] && { skip "--no-docker"; return; }
+  stack_prepare || return
+  check_retry "compose build" $NICE $COMPOSE build
   check "compose up" $COMPOSE up -d
   STACK_UP=1
   check "the extension answers on the broker and the router answers SQL" stack_ready
-  check "fractalsqld is healthy" bash -c "$COMPOSE ps fractalsqld | grep -q healthy"
+  check "fractalsqld is healthy" stack_daemon_healthy
 }
 
 sql() { curl -sf -m 120 -X POST -H 'Content-Type: application/json' -d "$1" "$DRUID_URL/druid/v2/sql"; }
@@ -1277,8 +1174,8 @@ gate_24_demo() {
   # Every write in a demo is a Druid ingestion task, so a kit costs about a minute. Two small kits keep the gate inside its budget: one
   # that runs the fixtures and the SQL functions, one that also calls the embedding endpoint through the daemon. The 1000-line API
   # reference kit is a long run and is opt-in (FSQL_DEMO_FULL=1).
-  check "demo runner: the SQL function kit" bash -c "cd demo && $NICE timeout 300 python3 run_demo.py --file demo.sql --quiet"
-  check "demo runner: the vector kit, including an embedding call" bash -c "cd demo && $NICE timeout 300 python3 run_demo.py --file demo-fractal-vector.sql --quiet"
+  check_retry "demo runner: the SQL function kit" bash -c "cd demo && $NICE timeout 300 python3 run_demo.py --file demo.sql --quiet"
+  check_retry "demo runner: the vector kit, including an embedding call" bash -c "cd demo && $NICE timeout 300 python3 run_demo.py --file demo-fractal-vector.sql --quiet"
   if [ "${FSQL_DEMO_FULL:-0}" = 1 ]; then
     # the index kit builds an IVF index through MSQ writes (a few minutes): it proves build, search, candidates, refresh, ids and rebuild live
     check "demo runner: the index kit (build, indexed search, refresh, ids, rebuild, drop)" bash -c "cd demo && $NICE timeout 900 python3 run_demo.py --file demo-fractal-index.sql --quiet"
@@ -1370,25 +1267,25 @@ gate_28_daemon_outage() {
 # The matrix
 # ---------------------------------------------------------------------------------------------
 GATES=(
-  "01 build_daemon      C daemon and fsqlctl build clean, no database client            ~15s"
-  "02 build_jvm         JVM daemon: JNI library and jar                                  ~20s"
+  "01 build_daemon      the daemon and fsqlctl build clean                               ~20s"
+  "02 build_jvm         the daemon's jar: main class, engine beside it, no native code   ~10s"
   "03 jvm_selftest      frames, HMAC vector, idempotency cache, config parser            ~5s"
-  "04 protocol_c        FSQ v2 conformance against the C daemon                          ~15s"
-  "05 protocol_jvm      FSQ v2 conformance against the JVM daemon                        ~15s"
-  "06 parity            the JVM daemon answers pure calls exactly as the C one           ~10s"
-  "07 contexts          four reasoning contexts x both daemons x three chat modes        ~60s"
+  "04 protocol          FSQ v2 conformance                                               ~15s"
+  "05 mutation          mutated requests, arguments, config and ledger: only refusals    ~30s"
+  "06 reference         deterministic calls answer with the recorded bytes               ~5s"
+  "07 contexts          four reasoning contexts x three chat modes                       ~30s"
   "08 daemon_config     config validation, reload refusal and apply                      ~15s"
   "09 daemon_security   wrong key, uid allow-list, connection and idle limits            ~15s"
   "10 enterprise        signature check, ledger, tamper refusal, dormant path            ~30s"
-  "11 extension         unit tests, package, jar contents                                ~90s"
-  "12 mcp_build         MCP server builds, 108 tools, no embedded engine                 ~40s"
+  "11 extension         unit tests, package, jar contents (no native code)               ~90s"
+  "12 mcp_build         MCP server builds, 108 tools, no native code                     ~40s"
   "13 mcp_locks         schema lock, safety lock and manifest agree with the table       ~5s"
   "14 mcp_contract      alignment checker                                                ~5s"
   "15 mcp_protocol      MCP initialize/tools/annotations/schema errors, no cluster       ~10s"
-  "16 think            reasoning effort per setting and provider shape, both daemons, never on embeds   ~40s"
-  "17 calls_all        every registry function with ordinary and junk arguments, both daemons: never a crash   ~60s"
-  "18 workout          every registry function used as documented, sessions, ledger and audit; both daemons   ~60s"
-  "19 oom              allocation failures injected at random while the registry is used: the daemon survives   ~45s"
+  "16 think            reasoning effort per setting and provider shape, never on embeds   ~20s"
+  "17 calls_all        every registry function with ordinary and junk arguments, and a corpus of odd calls: never a crash   ~30s"
+  "18 workout          every registry function used as documented, sessions, ledger and audit, odd configurations   ~90s"
+  "19 oom              requests a small heap cannot hold while the registry is used: the daemon survives   ~2m"
   "20 stack_up          docker compose: fractalsqld + Druid + mock provider              ~3m"
   "21 sql_functions     SQL expressions, session config, reasoning through the daemon    ~20s"
   "22 service           /fractalsql endpoints: schema, text-to-SQL, agents, vectorizer   ~60s"
@@ -1398,63 +1295,57 @@ GATES=(
   "26 multihost         opt-in: two brokers, a daemon each; router spread; one down affects only its broker   ~90s"
   "27 ledger_collect    opt-in: a ledger per host collected, checked offline, tampering caught  ~30s"
   "28 daemon_outage     the daemon stopped under a running stack: Druid keeps answering, calls recover with no restart  ~60s"
-  "29 mcp_mock         every MCP tool against a stand-in Druid, healthy and failing; no cluster       ~60s"
+  "29 mcp_mock         every MCP tool against a stand-in Druid, healthy and failing; no cluster       ~2.5m"
   "30 enterprise_edges malformed head files, bytes changed in the chain, a bad library or signature or temp dir or ledger path   ~90s"
-  "31 enterprise_mock  the enterprise seam against a stand-in library: errors, counts out of range, missing symbols   ~30s"
-  "32 hardening        the daemon, the CLI, the JNI library and the MCP server carry the hardening flags   ~20s"
-  "33 analysis         static analysis of the C sources against the accepted findings   ~100s"
+  "31 enterprise_mock  the enterprise seam against a stand-in library: errors, counts out of range, missing parts   ~30s"
+  "32 hardening        the extension, daemon, client and MCP server are plain Java   ~20s"
   "34 rss_growth       the daemon's resident size does not grow over repeated passes   ~90s"
   "35 stress           concurrent, mixed use of the daemon, with the answers checked   ~90s"
   "36 ledger_crash     the daemon killed while it writes: the chain is still sound   ~120s"
   "37 ledger_variants  SIGTERM, two writers, flush/compact/reset in the mix and a file-size limit: the chain is still sound   ~60s"
   "38 ledger_fsync     each acknowledged ledger write is synced to disk before it is answered   ~5s"
-  "39 mcp_cli          the MCP server started with every command line, environment and Druid setting: it always ends in order   ~30s"
-  "40 jni_sanitizers   the JNI shim built with ASan and UBSan, the extension's native tests run against it   ~120s"
-  "44 jni_tsan         the JNI shim built with ThreadSanitizer, driven from eight threads (on demand: --gate 44)   ~60s"
+  "39 mcp_cli          the MCP server started with every command line, environment and Druid setting: it always ends in order   ~2m"
+  "40 core_bounds      the extension's refusal and dispatch tests, interpreted and verified   ~60s"
+  "44 core_stress      eight threads against the engine, every answer as one thread gives it   ~60s"
   "43 analyze_java     SpotBugs + find-sec-bugs over the extension against the accepted findings (on demand: --gate 43)   ~60s"
   "42 mcp_audit        vector dimension limit, numeric bounds, an endless Druid answer   ~15s"
-  "41 frame_auth       a forged frame is refused when its tag cannot be computed; keys under 16 bytes are refused   ~10s"
+  "41 frame_auth       a forged frame is refused, nothing is held for an unauthenticated peer, short keys are refused   ~10s"
   "45 precision       every SQL-visible distance is bit-identical to the sequential double reference   ~20s"
   "46 rename          fractal_sfs_converge is the convergence function; the old fractal_search is refused by name   ~20s"
   "47 index           the IVF index is built, searched and verified, and the index (not a flat scan) did the work   ~30s"
-  "48 domain_agents  the nine domain agents answer with their documented shape (the JVM daemon serves them)  ~2m"
+  "48 domain_agents  the nine domain agents answer with their documented shape                          ~2m"
   "49 id_emission    the agents surface the row's own id, not a scan position                            ~1m"
+  "50 mcp_socket_faults the MCP server while its socket calls fail or come back short, over HTTP and towards Druid   ~60s"
+  "51 secured_cluster   basic security on: permissions on endpoints, functions, native queries and MCP; its own stack   ~4m"
 )
 
 # ---------------------------------------------------------------------------------------------
-# Modes: --asan --ubsan --tsan --coverage --fuzz --analyze --fault --profile
+# Modes: --asan --ubsan --tsan --coverage --fuzz --fault --profile
 # ---------------------------------------------------------------------------------------------
-NATIVE_GATES="01,04,07,08,09,10,12,13,15,16,17,18,19,25,29,30,31,35,39,41,42"
-
-# the percentage and the counts for one metric in an lcov summary
-lcov_metric() { # lcov_metric FILE lines|functions|branches
-  lcov --summary "$1" --rc branch_coverage=1 --ignore-errors inconsistent,unused,mismatch,empty 2>/dev/null | sed -n "s/^ *$2\\.*: *\\([0-9.]*%\\) (\\([0-9]*\\) of \\([0-9]*\\).*/\\1 \\2 \\3/p" | head -1
-}
-
-# coverage_row LABEL FILE: one report row, and a note for anything under the 80% target
-coverage_row() {
-  local label="$1" info="$2" m pct cnt note=""
-  printf '  %s\n' "$label"
-  for m in lines functions branches; do
-    read -r pct cnt _ < <(lcov_metric "$info" "$m" | awk '{print $1, $2"/"$3}')
-    pct="${pct:-n/a}"; cnt="${cnt:-0/0}"
-    printf '    %-10s %8s   (%s)\n' "$m" "$pct" "$cnt"
-    case "$pct" in n/a) ;; *) awk -v p="${pct%\%}" 'BEGIN{exit !(p+0 < 80)}' && note="$note $m";; esac
-  done
-  [ -n "$note" ] && printf '    below the 80%% target:%s (best effort)\n' "$note"
-  return 0
-}
+NATIVE_GATES="01,04,06,07,08,09,10,12,13,15,16,17,18,19,25,29,30,31,35,39,41,42,50"
 
 # the Java side: JaCoCo over the extension's unit tests
 coverage_java() {
   have mvn || { echo "    (no mvn: the extension's Java coverage is not measured)"; return; }
-  local plat; plat="$(host_platform)"
-  sh druid-extension/src/main/native/build-native-linux.sh "$plat" >/dev/null 2>&1 || { echo "    (the native payload did not build: Java coverage skipped)"; return; }
-  ( cd druid-extension && mvn -q -B org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent test \
-      -Dfsql.platform="$plat" >"$ART/jacoco.out" 2>&1
+  ( cd druid-extension
+    # a run that could not fetch an artifact is tried again with the updates forced, waiting longer each time
+    mvn_cov() {
+      local attempt pause=60
+      for attempt in 1 2 3; do
+        case "$attempt" in
+          1) mvn -q -B "$@" && return 0 ;;
+          2) mvn -q -B -U "$@" && return 0 ;;
+          *) mvn -q -B -U -s "$MIRROR_SETTINGS" "$@" && return 0 ;;
+        esac
+        [ "$attempt" = 3 ] && return 1
+        sleep "$pause"; pause=$((pause * 3))
+      done
+      return 1
+    }
+    mvn_cov org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent test >"$ART/jacoco.out" 2>&1
     # exec files concatenate: the unit tests' data and what the live cluster recorded make one report
     if [ -s "$ART/jacoco/cluster.exec" ]; then cat "$ART/jacoco/cluster.exec" >> target/jacoco.exec; echo "  (the live-cluster gates add their coverage of the extension)" >>"$ART/jacoco.out"; fi
-    mvn -q -B org.jacoco:jacoco-maven-plugin:0.8.12:report >>"$ART/jacoco.out" 2>&1 )
+    mvn_cov org.jacoco:jacoco-maven-plugin:0.8.12:report >>"$ART/jacoco.out" 2>&1 )
   python3 - "$PWD/druid-extension/target/site/jacoco/jacoco.xml" <<'PY'
 import sys, xml.etree.ElementTree as ET
 try:
@@ -1475,47 +1366,85 @@ PY
 
 coverage_report() { # coverage_report TREE : run inside the instrumented copy
   local W="$1" out="$ART/cov"; mkdir -p "$out"
-  ( cd "$W"
-    lcov --capture --directory service/build --output-file "$out/svc.all" --rc branch_coverage=1 --filter branch,line --ignore-errors inconsistent,unused,mismatch,gcov,source,negative >/dev/null 2>&1
-    lcov --extract "$out/svc.all" "$W/service/*" --output-file "$out/svc.part" --rc branch_coverage=1 --ignore-errors unused,inconsistent >/dev/null 2>&1
-    lcov --remove "$out/svc.part" "$W/service/build/*" "$W/service/tests/*" --output-file "$out/svc.info" --rc branch_coverage=1 --ignore-errors unused,inconsistent >/dev/null 2>&1
-    lcov --capture --directory mcp/src --output-file "$out/mcp.all" --rc branch_coverage=1 --filter branch,line --ignore-errors inconsistent,unused,mismatch,gcov,source,negative >/dev/null 2>&1
-    lcov --extract "$out/mcp.all" "$W/mcp/src/*" --output-file "$out/mcp.info" --rc branch_coverage=1 --ignore-errors unused,inconsistent >/dev/null 2>&1
-  )
   echo
   echo "============================================================"
   echo "coverage: src   (target: 80% lines, functions, branches; best effort)"
   echo "============================================================"
-  coverage_row "C daemon and adapter (service/), from the daemon gates" "$out/svc.info"
+  coverage_daemon "$W" "$out"
   ( cd "$W" && coverage_java )
   echo
   echo "============================================================"
   echo "coverage: mcp   (target: 80% lines, functions, branches; best effort)"
   echo "============================================================"
-  coverage_row "MCP server (mcp/src), from the offline MCP gates" "$out/mcp.info"
-  echo "  by file (lines / functions / branches):"
-  python3 - "$out/mcp.info" "$W/" <<'PY'
-import sys
-info, root = sys.argv[1], sys.argv[2]
-rows, cur = [], None
-for ln in open(info, errors="replace"):
-    ln = ln.strip()
-    if ln.startswith("SF:"):
-        cur = {"f": ln[3:].replace(root, ""), "LF": 0, "LH": 0, "FNF": 0, "FNH": 0, "BRF": 0, "BRH": 0}
-    elif cur is not None and ":" in ln and ln.split(":")[0] in cur:
-        cur[ln.split(":")[0]] = int(ln.split(":")[1])
-    elif ln == "end_of_record" and cur is not None:
-        rows.append(cur); cur = None
-pc = lambda h, t: ("%5.1f%%" % (100.0 * h / t)) if t else "   -  "
-for r in sorted(rows, key=lambda r: r["f"]):
-    print("    %-34s %s  %s  %s" % (r["f"], pc(r["LH"], r["LF"]), pc(r["FNH"], r["FNF"]), pc(r["BRH"], r["BRF"])))
-PY
-  # worklists: what is still uncovered, per file and function (the filtered MCP view drops compiler-generated scope-exit branches)
-  python3 scripts/cov_worklist.py lcov "$out/svc.info" "$out/worklist-svc.txt" --root "$W/" >/dev/null 2>&1
-  python3 scripts/cov_worklist.py lcov "$out/mcp.info" "$out/worklist-mcp.txt" --root "$W/" >/dev/null 2>&1
-  python3 scripts/cov_worklist.py lcov "$out/mcp.info" "$out/worklist-mcp-filtered.txt" --filter-scope-exit --root "$W/" 2>&1 | sed 's/^/  /'
+  coverage_mcp "$W" "$out"
   [ -f "$W/druid-extension/target/site/jacoco/jacoco.xml" ] && python3 scripts/cov_worklist.py jacoco "$W/druid-extension/target/site/jacoco/jacoco.xml" "$out/worklist-java.txt" >/dev/null 2>&1
   echo "  reports: $out"
+}
+
+# jacoco_jar ARTIFACT CLASSIFIER DIR: fetch one of JaCoCo's jars through Maven
+jacoco_jar() {
+  mvn -q -B org.apache.maven.plugins:maven-dependency-plugin:3.6.1:copy -Dartifact="org.jacoco:$1:0.8.12:jar:$2" \
+      -DoutputDirectory="$3" -f druid-extension/pom.xml >"$ART/jacoco-fetch.out" 2>&1
+}
+
+# The daemon records its own coverage with the same agent; the report covers the daemon's classes (the engine is not built here).
+cov_daemon_setup() {
+  local dir="$ART/jacoco-daemon"
+  mkdir -p "$dir"
+  jacoco_jar org.jacoco.agent runtime "$dir" && jacoco_jar org.jacoco.cli nodeps "$dir" \
+    || { echo "(JaCoCo did not download: the daemon's coverage is not measured)"; return; }
+  export FSQL_DAEMON_AGENT="-javaagent:$dir/org.jacoco.agent-0.8.12-runtime.jar=destfile=$dir/daemon.exec,includes=com.fractalsqlabs.fractalsql.daemon.*:com.fractalsqlabs.fractalsql.ctl.*,append=true"
+  export FSQLCTL_JAVA_OPTS="$FSQL_DAEMON_AGENT"
+  export FSQL_MCP_JAVA_OPTS="${FSQL_MCP_JAVA_OPTS:-} -javaagent:$dir/org.jacoco.agent-0.8.12-runtime.jar=destfile=$dir/mcp.exec,includes=com.fractalsqlabs.fractalsql.mcp.*,append=true"
+}
+coverage_mcp() { # coverage_mcp TREE OUT
+  local dir="$ART/jacoco-daemon"
+  [ -s "$dir/mcp.exec" ] || { echo "  (the MCP server's coverage was not recorded)"; return; }
+  java -jar "$dir/org.jacoco.cli-0.8.12-nodeps.jar" report "$dir/mcp.exec" --classfiles "$1/mcp/build/classes" \
+       --sourcefiles "$1/mcp/src/main/java" --xml "$2/mcp.xml" --html "$2/mcp-html" >"$2/mcp-report.out" 2>&1 \
+    || { echo "  (the MCP server's coverage report failed: $2/mcp-report.out)"; return; }
+  python3 - "$2/mcp.xml" <<'PY'
+import sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+print("  MCP server (mcp/src), from the MCP gates")
+counters = {c.get("type"): (int(c.get("covered")), int(c.get("missed"))) for c in root.findall("counter")}
+for label, key in (("lines", "LINE"), ("functions", "METHOD"), ("branches", "BRANCH")):
+    cov, miss = counters.get(key, (0, 0)); tot = cov + miss
+    print("    %-10s %7.1f%%   (%d/%d)%s" % (label, 100.0 * cov / tot if tot else 0.0, cov, tot,
+                                           "   below the 80% target" if tot and cov < 0.8 * tot else ""))
+print("  by file (lines / branches):")
+for p in root.findall("package"):
+    for f in sorted(p.findall("sourcefile"), key=lambda f: f.get("name")):
+        c = {x.get("type"): (int(x.get("covered")), int(x.get("missed"))) for x in f.findall("counter")}
+        pc = lambda k: ("%5.1f%%" % (100.0 * c[k][0] / sum(c[k]))) if k in c and sum(c[k]) else "   -  "
+        print("    %-24s %s  %s" % (f.get("name"), pc("LINE"), pc("BRANCH")))
+PY
+  python3 scripts/cov_worklist.py jacoco "$2/mcp.xml" "$2/worklist-mcp.txt" >/dev/null 2>&1
+}
+
+coverage_daemon() { # coverage_daemon TREE OUT
+  local dir="$ART/jacoco-daemon"
+  [ -s "$dir/daemon.exec" ] || { echo "  (the daemon's coverage was not recorded)"; return; }
+  java -jar "$dir/org.jacoco.cli-0.8.12-nodeps.jar" report "$dir/daemon.exec" --classfiles "$1/service/build/jvm/classes" \
+       --sourcefiles "$1/service/jvm/src/main/java" --sourcefiles "$1/service/cli/src" --xml "$2/daemon.xml" --html "$2/daemon-html" >"$2/daemon-report.out" 2>&1 \
+    || { echo "  (the daemon's coverage report failed: $2/daemon-report.out)"; return; }
+  # classes of the engine package are compiled into the daemon's jar tree too: only the daemon's own are counted
+  python3 - "$2/daemon.xml" <<'PY'
+import sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+print("  fractalsqld (service/jvm), from the daemon gates")
+for label, key in (("lines", "LINE"), ("functions", "METHOD"), ("branches", "BRANCH")):
+    cov = miss = 0
+    for p in root.findall("package"):
+        if p.get("name").endswith("/daemon"):
+            for c in p.findall("counter"):
+                if c.get("type") == key:
+                    cov += int(c.get("covered")); miss += int(c.get("missed"))
+    tot = cov + miss
+    print("    %-10s %7.1f%%   (%d/%d)%s" % (label, 100.0 * cov / tot if tot else 0.0, cov, tot,
+                                           "   below the 80% target" if tot and cov < 0.8 * tot else ""))
+PY
+  python3 scripts/cov_worklist.py jacoco "$2/daemon.xml" "$2/worklist-daemon.txt" >/dev/null 2>&1
 }
 
 # The extension runs inside Druid in the live-cluster gates; a JaCoCo agent on those JVMs records which of its lines that exercised.
@@ -1543,16 +1472,18 @@ run_native() {
   local W="$ART/native" rc
   mkdir -p "$W"
   rsync -a --exclude build --exclude '*.o' --exclude '*.d' --exclude '*.gcda' --exclude '*.gcno' --exclude target --exclude dist \
-        --exclude 'mcp/fractalsql-druid-mcp' --exclude 'docker/druid/extensions' --exclude .git ./ "$W/"
+        --exclude 'mcp/fractalsql-druid-mcp' --exclude mcp/deprecated-cpp --exclude 'docker/druid/extensions' --exclude .git ./ "$W/"
   echo "fractalsql-druid build_test  ${SAN:+$SAN }$([ "$COV" = 1 ] && echo "coverage ")(instrumented copy: $W)"
-  # The sanitized runs start with a fixed address space layout (see SAN_PREFIX above).
-  local pre=""
-  case "$SAN" in tsan|asan|ubsan) pre="$SAN_PREFIX";; esac
   local gates="${ONLY:-$NATIVE_GATES}"
+  [ "$COV" = 1 ] && have mvn && cov_daemon_setup
   [ "$COV" = 1 ] && [ -z "$ONLY" ] && [ "$NO_DOCKER" = 0 ] && have docker && have mvn && cov_cluster_setup
   # coverage also drives the MCP server through the live cluster (every tool family), when Docker is here
   [ "$COV" = 1 ] && [ -z "$ONLY" ] && [ "$NO_DOCKER" = 0 ] && have docker && have mvn && gates="$gates,11,20,21,22,23,24,25"
-  ( cd "$W" && FSQL_NATIVE=1 FSQL_SAN="$SAN" FSQL_COV="$COV" FSQL_TEST_DIR="$ART/run" $pre ./build_test.sh --gate "$gates" )
+  # and the gates that exercise the features the instrumented modes do not reach: the index, the ledger's
+  # crash and variant paths, the precision and rename gates and the daemon's own self-test. Without them
+  # the whole index API and the ledger's error paths are measured as untested.
+  [ "$COV" = 1 ] && gates="$gates,03,36,37,38,45,46,47"
+  ( cd "$W" && FSQL_NATIVE=1 FSQL_SAN="$SAN" FSQL_COV="$COV" FSQL_TEST_DIR="$ART/run" ./build_test.sh --gate "$gates" )
   rc=$?
   if [ "$COV" = 1 ]; then
     # the daemon's error paths: a misbehaving provider, a killed daemon, bad inputs
@@ -1563,317 +1494,81 @@ run_native() {
 }
 
 mode_fuzz() {
-  local fz secs="${FSQL_FUZZ_SECS:-30}" W="$ART/fuzz" t
-  for fz in clang++-18 clang++-17 clang++-16 clang++; do have "$fz" && break; fz=""; done
-  [ -n "$fz" ] || { skip "no clang++ with libFuzzer"; return; }
-  mkdir -p "$W"
-  local common=(-std=c++17 -O1 -g -fsanitize=fuzzer,address -Imcp/src -Imcp/vendor)
-  echo "---- fuzz (libFuzzer, ${secs}s per target)"
-  check "build fuzz_mcp_vectors" $fz "${common[@]}" tests/fuzz/fuzz_mcp_vectors.cpp mcp/src/vectors.cpp mcp/src/errors.cpp -o "$W/fuzz_mcp_vectors"
-  check "build fuzz_mcp_jsonrpc" $fz "${common[@]}" tests/fuzz/fuzz_mcp_jsonrpc.cpp tests/fuzz/mcp_evp_stub.cpp mcp/src/jsonrpc_server.cpp \
-        mcp/src/errors.cpp mcp/src/logging.cpp mcp/src/prompts.cpp mcp/src/resources.cpp mcp/src/tool_registry.cpp -lssl -lcrypto -lpthread -o "$W/fuzz_mcp_jsonrpc"
-  for t in vectors jsonrpc; do
-    [ -x "$W/fuzz_mcp_$t" ] || continue
-    mkdir -p "$W/new_$t"
-    check "replay the $t corpus" env ASAN_OPTIONS=detect_leaks=0 "$W/fuzz_mcp_$t" -runs=0 "tests/fuzz/corpus_mcp_$t/"
-    check "fuzz $t for ${secs}s" env ASAN_OPTIONS=detect_leaks=0 "$W/fuzz_mcp_$t" -max_total_time="$secs" -artifact_prefix="$W/crash_$t-" "$W/new_$t" "tests/fuzz/corpus_mcp_$t/"
+  local secs="${FSQL_FUZZ_SECS:-30}" t
+  echo "---- fuzz (the MCP server, ${secs}s per target)"
+  check "make the MCP server" $NICE make -C mcp
+  for t in jsonrpc vectors; do
+    mkdir -p "tests/fuzz/corpus_mcp_$t"
+    check "replay the $t corpus, then mutate it for ${secs}s" $NICE make -C mcp fuzz TARGET="$t" SECS="$secs" ${FSQL_FUZZ_SEED:+SEED="$FSQL_FUZZ_SEED"}
+    grep -aE '^[0-9]+ inputs, seed' "$ART/last.out" | sed 's/^/      /'
   done
 
-  # ---- the daemon's own targets: the C adapter and the daemon, fuzzed.
-  # A C compiler with libFuzzer (and its runtime) is needed; the probe
-  # below says so plainly when there is none.
-  fzc=""
-  local c
-  for c in clang-18 clang-17 clang-16 clang-15 clang-14 clang-13 clang-12 clang; do
-    have "$c" || continue
-    printf 'int LLVMFuzzerTestOneInput(const unsigned char*d,unsigned long s){return 0;}\n' > "$W/probe.c"
-    if "$c" -fsanitize=fuzzer,address -O1 "$W/probe.c" -o "$W/probe" >/dev/null 2>&1; then fzc="$c"; break; fi
-  done
-  if [ -z "$fzc" ]; then
-    skip "no clang with libFuzzer (the daemon's fuzz targets are skipped)"
-    return
-  fi
-  local plat core gen
-  plat="$(host_platform)"
-  core="include/$plat/libfractalsql-community-sovereign-c.a"
-  [ -f "$core" ] || core="include/libfractalsql-community-sovereign-c.a"
-  [ -f "$core" ] || { skip "no vendored core archive for $plat (the daemon's fuzz targets are skipped)"; return; }
-  gen="$W/gen"; mkdir -p "$gen"
-  if ! python3 service/scripts/gen_udf.py "$gen" >"$W/gen_udf.out" 2>&1; then
-    fail "the function table could not be generated"; sed 's/^/      /' "$W/gen_udf.out" | tail -5; return
-  fi
-  # The daemon's sources, instrumented, linked against the vendored core.
-  local svc_common=(-O1 -g -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer
-                    -Iinclude -Iservice/adapter/src -Iservice/protocol -Iservice -I"$gen")
-  local svc_libs=(-lcrypto -lpthread -ldl -lm)
-
-  # svc_fuzz_run BIN CORPUS OUT LOG ARGS...
-  # Runs the fuzzer and says what happened:
-  #   0  the run finished
-  #   1  the run found something: a sanitizer report, a libFuzzer crash
-  #      report, or a crash artifact
-  #   2  the sanitizer would not start: the process died before it
-  #      printed anything. The sanitizer reserves a very large address
-  #      space at start-up, and that reservation fails intermittently on
-  #      some hosts (a container with a fragmented address space, for
-  #      one). Such a run says nothing about the code under test, so it
-  #      is retried, and reported if it keeps happening.
-  svc_fuzz_run() {
-    local prefix="$1" bin="$2" corpus="$3" out="$4" log="$5"; shift 5
-    local attempt=1 rc=1
-    while [ "$attempt" -le 3 ]; do
-      env ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1 \
-        $SAN_PREFIX "$bin" "$@" -artifact_prefix="$prefix" "$out" "$corpus" >"$log" 2>&1
-      rc=$?
-      [ "$rc" -eq 0 ] && return 0
-      if grep -qE 'AddressSanitizer|runtime error:|libFuzzer: deadly signal|SUMMARY: (Address|Undefined)|ERROR:' "$log"; then
-        return 1
-      fi
-      if [ -s "$log" ]; then return 1; fi
-      attempt=$((attempt+1))
-    done
-    return 2
-  }
-
-  # svc_fuzz_target NAME HARNESS [EXCLUDED_ADAPTER_SOURCE]
-  # The harness is compiled together with the adapter's sources, so the
-  # static functions it needs are the product's own. A harness that
-  # includes an adapter source itself excludes that source from the
-  # separately compiled list (it would be defined twice).
-  svc_fuzz_target() {
-    local name="$1" harness="$2" excl="${3:-}" srcs=() f bin corpus dict="" rc
-    for f in service/adapter/src/*.c; do
-      [ -n "$excl" ] && [ "$(basename "$f")" = "$excl" ] && continue
-      srcs+=("$f")
-    done
-    bin="$W/fuzz_svc_$name"
-    if ! check "build fuzz_svc_$name" $fzc "${svc_common[@]}" "$harness" "${srcs[@]}" "$core" "${svc_libs[@]}" -o "$bin"; then
-      sed 's/^/      /' "$ART/last.out" | tail -12
-      return
-    fi
-    corpus="tests/fuzz/corpus_svc_$name"
-    mkdir -p "$corpus" "$W/new_svc_$name"
-    rc=0
-    svc_fuzz_run "$W/crash_svc_${name}_" "$bin" "$corpus" "$W/new_svc_$name" "$W/replay_svc_$name.out" -runs=0 || rc=$?
-    case "$rc" in
-      0) pass "replay the $name corpus";;
-      2) skip "the sanitizer would not start for the $name corpus (the host's address space)";;
-      *) fail "replay the $name corpus"; sed 's/^/      /' "$W/replay_svc_$name.out" | tail -12
-         ls -1 "$W"/crash_svc_* 2>/dev/null | sed 's/^/      artifact: /';;
-    esac
-    [ -f tests/fuzz/dict_svc.dict ] && dict="-dict=tests/fuzz/dict_svc.dict"
-    # The time-bounded run: the new interesting inputs land in the
-    # artifact directory, a crash in the artifact directory too.
-    rc=0
-    svc_fuzz_run "$W/crash_svc_${name}_" "$bin" "$corpus" "$W/new_svc_$name" "$W/fuzz_svc_$name.out" \
-      -max_total_time="$secs" $dict || rc=$?
-    case "$rc" in
-      0) pass "fuzz $name for ${secs}s";;
-      2) skip "the sanitizer would not start for $name (the host's address space)";;
-      *) fail "fuzz $name for ${secs}s"
-         sed 's/^/      /' "$W/fuzz_svc_$name.out" | tail -12
-         ls -1 "$W"/crash_svc_* 2>/dev/null | sed 's/^/      artifact: /';;
-    esac
-    grep -E "^#.*(cov|ft|corp|exec/s)" "$W/fuzz_svc_$name.out" | tail -1 | sed 's/^/      /'
-    echo "      new interesting inputs: $(find "$W/new_svc_$name" -type f | wc -l) (in $W/new_svc_$name)"
-  }
-
-  svc_fuzz_target udf    tests/fuzz/fuzz_svc_udf.c
-  svc_fuzz_target parse  tests/fuzz/fuzz_svc_parse.c
-  svc_fuzz_target redact tests/fuzz/fuzz_svc_redact.c
-  svc_fuzz_target t2s    tests/fuzz/fuzz_svc_t2s.c    fractalsql_textsql.c
-  svc_fuzz_target ledger tests/fuzz/fuzz_svc_ledger.c fractalsql_enterprise.c
-  svc_fuzz_target frame  tests/fuzz/fuzz_svc_frame.c
-  svc_fuzz_target frame_auth tests/fuzz/fuzz_svc_frame_auth.c
-  svc_fuzz_target config tests/fuzz/fuzz_svc_config.c
-  svc_fuzz_target sig    tests/fuzz/fuzz_svc_sig.c    fractalsql_enterprise.c
+  # ---- the daemon: mutated requests, argument text, configuration and ledger files
+  echo "---- fuzz (the daemon, $((secs * 4))s)"
+  check "mutate what the daemon parses for $((secs * 4))s" $NICE make -C service jvm-fuzz SECS="$((secs * 4))" ${FSQL_FUZZ_SEED:+SEED="$FSQL_FUZZ_SEED"}
+  grep -aE '^[0-9]+ inputs, seed' "$ART/last.out" | sed 's/^/      /'
 }
 
-mode_analyze() {
-  # Static analysis of the C sources, against a baseline of the findings
-  # that have been read and accepted (tests/analysis/baseline.txt). A
-  # finding that is not in the baseline fails the run, and so does one the
-  # tools report more often than the baseline accepts. A baseline entry
-  # the run no longer reports is reported and does not fail the run: the
-  # tools do not report the same findings on every platform.
-  #
-  # The three tools read the same sources and share nothing, so they run at
-  # the same time: the wall clock is the slowest one, not the sum.
-  #
-  # The check sets, and why each one is what it is, are in
-  # tests/analysis/README.md. The tool versions are recorded in the run's
-  # output.
-  local out="${1:-$ART/analyze}"; mkdir -p "$out"
-  echo "---- static analysis"
-  local pids=()
-
-  if have gcc; then
-    echo "    gcc $(gcc -dumpversion)"
-    (
-      t0=$(date +%s)
-      # One file at a time, each compiled to /dev/null: the analyzer's
-      # leak checker only runs on a real compilation, and this way no
-      # object file is left in the tree.
-      ( cd service && for f in adapter/src/*.c daemon/fractalsqld.c cli/fsqlctl.c; do
-          gcc -fanalyzer -Wall -Wextra -std=gnu11 -O1 -I../include -Iadapter/src -Ibuild/gen \
-              -c "$f" -o /dev/null
-        done ) > "$out/gcc-fanalyzer.txt" 2>&1
-      echo "    gcc -fanalyzer: $(( $(date +%s) - t0 ))s, $(grep -c 'warning:' "$out/gcc-fanalyzer.txt") finding(s)"
-    ) & pids+=($!)
-  else
-    echo "    (gcc is not installed: the gcc -fanalyzer pass is skipped)"
-  fi
-
-  if have clang-tidy; then
-    echo "    clang-tidy $(clang-tidy --version | sed -n 's/.*version \([0-9.]*\).*/\1/p' | head -1)"
-    (
-      t0=$(date +%s)
-      ( cd service && clang-tidy -quiet \
-          --checks="-*,clang-analyzer-*,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,bugprone-*,cert-*,-bugprone-easily-swappable-parameters,-cert-err33-c" \
-          adapter/src/*.c daemon/fractalsqld.c cli/fsqlctl.c \
-          -- -I../include -Iadapter/src -Ibuild/gen -std=gnu11 ) > "$out/clang-tidy.txt" 2>&1
-      echo "    clang-tidy: $(( $(date +%s) - t0 ))s, $(grep -c 'warning:' "$out/clang-tidy.txt") finding(s)"
-    ) & pids+=($!)
-  else
-    echo "    (clang-tidy is not installed: the clang-tidy pass is skipped)"
-  fi
-
-  if have cppcheck; then
-    echo "    $(cppcheck --version)"
-    (
-      t0=$(date +%s)
-      # --max-configs=1: one preprocessor configuration per file. Checking every #ifdef combination took four minutes here
-      # and reported the same findings as one configuration.
-      cppcheck --enable=warning,portability --inline-suppr --std=c11 --quiet --max-configs=1 -j4 --suppress=toomanyconfigs \
-          -I include -I service/adapter/src -I service/protocol \
-          service/adapter/src service/daemon service/cli > "$out/cppcheck.txt" 2>&1
-      echo "    cppcheck: $(( $(date +%s) - t0 ))s, $(grep -cE '^[^ ].*:[0-9]+' "$out/cppcheck.txt") finding(s)"
-    ) & pids+=($!)
-  else
-    echo "    (cppcheck is not installed: the cppcheck pass is skipped)"
-  fi
-  [ "${#pids[@]}" -gt 0 ] && wait "${pids[@]}"
-
-  echo "    reports: $out"
-  if [ ! -f tests/analysis/baseline.txt ]; then
-    fail "the static-analysis baseline (tests/analysis/baseline.txt) is missing"
-    return
-  fi
-  FSQL_ANALYZE_ROOT="$PWD" python3 tests/analysis/compare.py tests/analysis/baseline.txt \
-      "$out/gcc-fanalyzer.txt" "$out/clang-tidy.txt" "$out/cppcheck.txt" > "$out/compare.out" 2>&1
-  local rc=$?
-  sed 's/^/      /' "$out/compare.out"
-  if [ "$rc" -eq 0 ]; then pass "the static-analysis findings match the baseline"; else fail "the static-analysis findings differ from the baseline"; fi
-}
-
-mode_analyze_cpp() {
-  # The same analysis for the MCP server's C++17 (mcp/src), against tests/analysis/baseline-cpp.txt. clang-tidy over the
-  # C++ takes about nine minutes on one core (the JSON library is heavy), so it is spread over four processes and kept
-  # out of the default run: it is a mode, not a gate.
-  local out="${1:-$ART/analyze-cpp}"; mkdir -p "$out"
-  echo "---- static analysis (the MCP server, C++17)"
-  local t0
-  if have clang-tidy; then
-    echo "    clang-tidy $(clang-tidy --version | sed -n 's/.*version \([0-9.]*\).*/\1/p' | head -1)"
-    t0=$(date +%s)
-    ( cd mcp && ls src/*.cpp src/adapters/*.cpp | xargs -P 4 -I{} clang-tidy -quiet \
-        --checks="-*,clang-analyzer-*,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,bugprone-*,cert-*,-bugprone-easily-swappable-parameters,-cert-err33-c" \
-        {} -- -std=c++17 -Isrc -Ivendor '-DFSQL_MCP_VERSION="2.0.0"' ) > "$out/clang-tidy-cpp.txt" 2>&1
-    echo "    clang-tidy: $(( $(date +%s) - t0 ))s, $(grep -c 'warning:' "$out/clang-tidy-cpp.txt") finding(s)"
-  else
-    echo "    (clang-tidy is not installed: the clang-tidy pass is skipped)"
-  fi
-  if have cppcheck; then
-    echo "    $(cppcheck --version)"
-    t0=$(date +%s)
-    cppcheck --enable=warning,portability --inline-suppr --std=c++17 --quiet --max-configs=1 -j4 \
-        --suppress=toomanyconfigs --suppress=missingIncludeSystem -I mcp/src -I mcp/vendor mcp/src > "$out/cppcheck-cpp.txt" 2>&1
-    echo "    cppcheck: $(( $(date +%s) - t0 ))s, $(grep -cE '^[^ ].*:[0-9]+' "$out/cppcheck-cpp.txt") finding(s)"
-  else
-    echo "    (cppcheck is not installed: the cppcheck pass is skipped)"
-  fi
-  echo "    reports: $out"
-  if [ ! -f tests/analysis/baseline-cpp.txt ]; then
-    fail "the C++ static-analysis baseline (tests/analysis/baseline-cpp.txt) is missing"
-    return
-  fi
-  FSQL_ANALYZE_ROOT="$PWD" python3 tests/analysis/compare.py tests/analysis/baseline-cpp.txt \
-      "$out/clang-tidy-cpp.txt" "$out/cppcheck-cpp.txt" > "$out/compare.out" 2>&1
-  local rc=$?
-  sed 's/^/      /' "$out/compare.out"
-  if [ "$rc" -eq 0 ]; then pass "the C++ static-analysis findings match the baseline"; else fail "the C++ static-analysis findings differ from the baseline"; fi
-}
 
 mode_fault() {
   echo "---- fault injection (a provider that misbehaves, a daemon that dies)"
   gate_01_build_daemon
-  [ "$NATIVE" = 1 ] || gate_02_build_jvm
-  local kind m port
-  for kind in $KINDS; do
-    for m in hang garbage error500 truncated empty longerr cycle; do
-      port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
-      python3 service/tests/fault_llm.py "$port" "$m" >/dev/null 2>&1 &
-      local fp=$!
-      for _ in $(seq 1 30); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.2; done
-      MOCK_PORT="$port"; daemon_conf "$D/fault.conf"
-      if daemon_start "$kind" "$D/fault.conf" "FSQL_REASONING_HTTP_TIMEOUT_MS=3000"; then
-        check "$kind daemon, provider $m: calls fail cleanly and the daemon stays up" python3 service/tests/fault.py "$D/d.sock" "$D/hmac.key" "$m"
-      else fail "$kind daemon did not start (provider $m)"; fi
-      daemon_stop; kill "$fp" 2>/dev/null; wait "$fp" 2>/dev/null
-    done
-  done
-  # the daemon is killed in the middle of a call, then started again
-  for kind in $KINDS; do
+  local m port fp
+  for m in hang garbage error500 truncated empty longerr cycle; do
     port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
-    python3 service/tests/fault_llm.py "$port" hang >/dev/null 2>&1 &
-    local fp=$!
+    python3 service/tests/fault_llm.py "$port" "$m" >/dev/null 2>&1 &
+    fp=$!
     for _ in $(seq 1 30); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.2; done
     MOCK_PORT="$port"; daemon_conf "$D/fault.conf"
-    if daemon_start "$kind" "$D/fault.conf" "FSQL_REASONING_HTTP_TIMEOUT_MS=60000"; then
-      check "$kind daemon killed mid-call: the client gets an error, and a restart serves again" bash -c "
-        python3 service/tests/fault.py '$D/d.sock' '$D/hmac.key' killed '$DPID' && rm -f '$D/d.sock'"
-    else fail "$kind daemon did not start (kill test)"; fi
-    DPID=""; kill "$fp" 2>/dev/null; wait "$fp" 2>/dev/null
-    mock_start >/dev/null; daemon_conf "$D/fault.conf"
-    if daemon_start "$kind" "$D/fault.conf"; then check "$kind daemon: serves again after being killed" ctl ping; else fail "$kind daemon did not restart"; fi
-    daemon_stop; mock_stop
+    if daemon_start "$D/fault.conf" "FSQL_REASONING_HTTP_TIMEOUT_MS=3000"; then
+      check "provider $m: calls fail cleanly and the daemon stays up" python3 service/tests/fault.py "$D/d.sock" "$D/hmac.key" "$m"
+    else fail "the daemon did not start (provider $m)"; fi
+    daemon_stop; kill "$fp" 2>/dev/null; wait "$fp" 2>/dev/null
   done
+  # the daemon is killed in the middle of a call, then started again
+  port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+  python3 service/tests/fault_llm.py "$port" hang >/dev/null 2>&1 &
+  fp=$!
+  for _ in $(seq 1 30); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.2; done
+  MOCK_PORT="$port"; daemon_conf "$D/fault.conf"
+  if daemon_start "$D/fault.conf" "FSQL_REASONING_HTTP_TIMEOUT_MS=60000"; then
+    check "daemon killed mid-call: the client gets an error, and a restart serves again" bash -c "
+      python3 service/tests/fault.py '$D/d.sock' '$D/hmac.key' killed '$DPID' && rm -f '$D/d.sock'"
+  else fail "the daemon did not start (kill test)"; fi
+  DPID=""; kill "$fp" 2>/dev/null; wait "$fp" 2>/dev/null
+  mock_start >/dev/null; daemon_conf "$D/fault.conf"
+  if daemon_start "$D/fault.conf"; then check "serves again after being killed" ctl ping; else fail "the daemon did not restart"; fi
+  daemon_stop; mock_stop
   # bad inputs at start
   daemon_conf "$D/g1.conf"; printf 'this is not a config\n\0\377' >> "$D/g1.conf"
-  check "a config with garbage in it does not crash the daemon" bash -c "timeout 3 '$FSQLD_C' -c '$D/g1.conf'; rc=\$?; [ \$rc -ne 134 ] && [ \$rc -ne 139 ]"
+  starts_or_refuses "a config with garbage in it" "$D/g1.conf"
   : > "$D/empty.key"; chmod 600 "$D/empty.key"; daemon_conf "$D/g2.conf"; sed -i "s#^hmac_key_file = .*#hmac_key_file = $D/empty.key#" "$D/g2.conf"
-  expect_fail "an empty key file is refused" timeout 5 "$FSQLD_C" -c "$D/g2.conf"
+  expect_fail "an empty key file is refused" timeout 5 "$FSQLD" -c "$D/g2.conf"
   daemon_conf "$D/g3.conf"; sed -i "s#^socket_path = .*#socket_path = /nonexistent-dir/x/d.sock#" "$D/g3.conf"
-  expect_fail "a socket path in a missing directory is refused" timeout 5 "$FSQLD_C" -c "$D/g3.conf"
+  expect_fail "a socket path in a missing directory is refused" timeout 5 "$FSQLD" -c "$D/g3.conf"
 }
 
 mode_profile() {
-  have valgrind || { skip "valgrind is not installed"; return; }
-  echo "---- profile (valgrind memcheck)"
-  gate_01_build_daemon; gate_12_mcp_build
-  VG="valgrind -q --error-exitcode=99 --leak-check=full --errors-for-leak-kinds=definite --track-origins=no"
-  mock_start || { fail "mock provider did not start"; return; }
-  daemon_conf "$D/v.conf"
-  if daemon_start c "$D/v.conf"; then
-    check "C daemon under valgrind: protocol conformance" python3 service/tests/conformance.py "$D/d.sock" "$D/hmac.key" "$D/daemon.log"
-    check "C daemon under valgrind: the reasoning contexts" python3 service/tests/contexts.py "$D/d.sock" "$D/hmac.key" "$ART/mock.log" text
-  else fail "C daemon did not start under valgrind"; tail -5 "$D/daemon.log"; fi
-  daemon_stop; mock_stop; VG=""
-  printf '#!/bin/sh\nexec valgrind -q --error-exitcode=99 --leak-check=full --errors-for-leak-kinds=definite "%s/mcp/fractalsql-druid-mcp" "$@"\n' "$ROOT" > "$ART/mcp-vg.sh"
-  chmod +x "$ART/mcp-vg.sh"; cp mcp/.mcp-schema-lock mcp/.mcp-safety-annotations-lock "$ART/" 2>/dev/null
-  check "MCP server under valgrind: the offline protocol suite" python3 mcp/tests/druid_mcp_offline.py "$ART/mcp-vg.sh"
+  have /usr/bin/time || [ -x /usr/bin/time ] || { skip "GNU time is not installed"; return; }
+  echo "---- profile (peak memory of the MCP server)"
+  gate_12_mcp_build
+  printf '#!/bin/sh\nexec /usr/bin/time -a -o "%s/mcp-rss.txt" -f %%M "%s/mcp/fractalsql-druid-mcp" "$@"\n' "$ART" "$ROOT" > "$ART/mcp-time.sh"
+  chmod +x "$ART/mcp-time.sh"; cp mcp/.mcp-schema-lock mcp/.mcp-safety-annotations-lock "$ART/" 2>/dev/null
+  : > "$ART/mcp-rss.txt"
+  check "the offline protocol suite" python3 mcp/tests/druid_mcp_offline.py "$ART/mcp-time.sh"
+  check "the limit suite" python3 -I mcp/tests/mcp_audit_limits.py "$ART/mcp-time.sh"
+  check "every tool against a stand-in Druid, healthy and failing" python3 -I mcp/tests/mcp_mock_sweep.py "$ART/mcp-time.sh"
+  awk '/^[0-9]+$/ { n++; if ($1 > max) max = $1 } END { printf "      %d server runs, largest peak resident memory %.0f MiB\n", n, max / 1024 }' "$ART/mcp-rss.txt"
 }
 
 case "$MODE" in
   fuzz)    mode_fuzz;    echo "============================================================"; echo "passed: $PASS   failed: $FAIL   skipped: $SKIP"; [ "$FAIL" -eq 0 ]; exit;;
-  analyze) mode_analyze; echo "============================================================"; echo "passed: $PASS   failed: $FAIL   skipped: $SKIP"; [ "$FAIL" -eq 0 ]; exit;;
-  analyze_cpp) mode_analyze_cpp; echo "============================================================"; echo "passed: $PASS   failed: $FAIL   skipped: $SKIP"; [ "$FAIL" -eq 0 ]; exit;;
   fault)   mode_fault;   echo "============================================================"; echo "passed: $PASS   failed: $FAIL   skipped: $SKIP"; [ "$FAIL" -eq 0 ]; exit;;
   profile) mode_profile; echo "============================================================"; echo "passed: $PASS   failed: $FAIL   skipped: $SKIP"; [ "$FAIL" -eq 0 ]; exit;;
 esac
 if [ "$NATIVE" != 1 ] && { [ -n "$SAN" ] || [ "$COV" = 1 ]; }; then run_native; fi
 
-if [ "$LIST" = 1 ]; then printf '%s\n' "${GATES[@]}"; printf '%s\n' "modes: --asan --ubsan --tsan --coverage (gates $NATIVE_GATES, instrumented)  --fuzz  --analyze  --analyze-cpp  --fault  --profile"; exit 0; fi
+if [ "$LIST" = 1 ]; then printf '%s\n' "${GATES[@]}"; printf '%s\n' "modes: --asan --ubsan --tsan --coverage (gates $NATIVE_GATES, instrumented)  --fuzz  --fault  --profile"; exit 0; fi
 
 want() { # want NN
   [ -z "$ONLY" ] && return 0

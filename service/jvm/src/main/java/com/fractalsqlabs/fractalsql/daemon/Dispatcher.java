@@ -4,23 +4,23 @@
  */
 package com.fractalsqlabs.fractalsql.daemon;
 
+import com.fractalsqlabs.fractalsql.core.CoreException;
+
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
-/** Runs one request: the control opcodes, and the function calls through the native side. */
+/** Runs one request: the control opcodes and the function calls. */
 final class Dispatcher {
 
-    static final String VERSION = "2.0.0";
+    static final String VERSION = "2.1.0";
 
     private final HandleTable handles = new HandleTable();
     private final IdempotencyCache cache = new IdempotencyCache();
-    private final Map<String, Integer> fnIndex = new HashMap<>();
+    private final Functions functions = Functions.all();
     private final AtomicReference<DaemonConfig> config;
     private final Path configPath;
 
@@ -28,10 +28,6 @@ final class Dispatcher {
     {
         this.config = config;
         this.configPath = configPath;
-        final int n = Native.functionCount();
-        for (int i = 0; i < n; i++) {
-            fnIndex.put(Native.functionName(i), i);
-        }
     }
 
     /** The reply to a request: a status, the adapter's return code, a body. */
@@ -46,8 +42,25 @@ final class Dispatcher {
 
     private static final byte[] NONE = new byte[0];
 
-    IdempotencyCache.Reply dispatch(long conn, Protocol.Header h, byte[] payload)
+    /** A request's payload, which is let go as soon as it has been taken apart. */
+    static final class Inbound {
+        byte[] payload;
+
+        Inbound(byte[] payload)
+        {
+            this.payload = payload;
+        }
+    }
+
+    /**
+     * Runs one request.
+     *
+     * @param conn the connection it arrived on
+     * @param user the user id of that connection's peer
+     */
+    IdempotencyCache.Reply dispatch(long conn, int user, Protocol.Header h, Inbound in)
     {
+        final byte[] payload = in.payload;
         switch (h.opcode()) {
             case Protocol.OP_PING: {
                 final byte[] v = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN)
@@ -57,9 +70,9 @@ final class Dispatcher {
             case Protocol.OP_VERSION:
                 return text(Protocol.OK, "fractalsqld " + VERSION + " protocol " + Protocol.VERSION);
             case Protocol.OP_UDF_INIT:
-                return init(conn, payload);
+                return init(conn, in);
             case Protocol.OP_UDF_CALL:
-                return call(conn, h.context(), payload);
+                return call(conn, user, h.context(), in);
             case Protocol.OP_UDF_DEINIT:
                 return deinit(conn, payload);
             case Protocol.OP_CANCEL:
@@ -97,28 +110,34 @@ final class Dispatcher {
         return off == p.length ? out : null;
     }
 
-    private static int wireToItem(int t)
+    private static int wireToKind(int t)
     {
         switch (t) {
-            case Protocol.T_INT: return 2;
-            case Protocol.T_REAL: return 1;
-            case Protocol.T_DECIMAL: return 4;
-            default: return 0;
+            case Protocol.T_INT: return Udf.INT;
+            case Protocol.T_REAL: return Udf.REAL;
+            case Protocol.T_DECIMAL: return Udf.DECIMAL;
+            default: return Udf.STRING;
         }
     }
 
-    private static int itemToWire(int t)
+    private static int kindToWire(int t)
     {
         switch (t) {
-            case 2: return Protocol.T_INT;
-            case 1: return Protocol.T_REAL;
-            case 4: return Protocol.T_DECIMAL;
+            case Udf.INT: return Protocol.T_INT;
+            case Udf.REAL: return Protocol.T_REAL;
+            case Udf.DECIMAL: return Protocol.T_DECIMAL;
             default: return Protocol.T_STRING;
         }
     }
 
-    private IdempotencyCache.Reply init(long conn, byte[] p)
+    private static boolean numeric(int kind)
     {
+        return kind == Udf.INT || kind == Udf.REAL;
+    }
+
+    private IdempotencyCache.Reply init(long conn, Inbound request)
+    {
+        final byte[] p = request.payload;
         final IdempotencyCache.Reply bad = text(Protocol.ERR_ARGS, "malformed init request");
         if (p.length < 1) {
             return bad;
@@ -137,43 +156,44 @@ final class Dispatcher {
         if (in == null) {
             return bad;
         }
-        final Integer idx = fnIndex.get(name);
-        if (idx == null) {
+        // The arguments have their own copies now.
+        request.payload = null;
+        final Functions.Entry function = functions.get(name);
+        if (function == null) {
             return text(Protocol.ERR_NOTSUP, "unknown function");
         }
         final int[] types = new int[nargs];
         final byte[][] consts = new byte[nargs][];
         for (int i = 0; i < nargs; i++) {
-            types[i] = wireToItem(in[i].type());
+            types[i] = wireToKind(in[i].type());
             if (in[i].isNull()) {
                 continue;
             }
-            if ((types[i] == 2 || types[i] == 1) && in[i].bytes().length != 8) {
+            if (numeric(types[i]) && in[i].bytes().length != 8) {
                 return bad;
             }
             consts[i] = in[i].bytes();
         }
-        final byte[] msg = new byte[Protocol.MSG_MAX];
-        final long ptr = Native.open(idx, types, consts, msg);
-        if (ptr == 0) {
-            int len = 0;
-            while (len < msg.length && msg[len] != 0) {
-                len++;
-            }
-            return text(Protocol.ERR_ARGS, len > 0 ? new String(msg, 0, len, StandardCharsets.UTF_8)
-                    : "initialization failed");
+        final Udf.Statement st = new Udf.Statement(types, consts);
+        final Udf.Body statement;
+        try {
+            statement = function.opener().open(st);
+        } catch (Udf.Refused e) {
+            return text(Protocol.ERR_ARGS, e.getMessage());
+        } catch (RuntimeException | OutOfMemoryError e) {
+            Log.error(name + ": " + e);
+            return text(Protocol.ERR_ARGS, "initialization failed");
         }
-        final int[] info = Native.info(ptr);
         final long id = handles.allocateId();
         final ByteBuffer body = ByteBuffer.allocate(17 + nargs).order(ByteOrder.LITTLE_ENDIAN);
         body.putLong(id);
-        body.putInt(info[0]);
-        body.put((byte) (info[1] != 0 ? 1 : 0));
+        body.putInt((int) st.maxLength);
+        body.put((byte) (st.maybeNull ? 1 : 0));
         body.putInt(nargs);
         for (int i = 0; i < nargs; i++) {
-            body.put((byte) itemToWire(info[2 + i]));
+            body.put((byte) kindToWire(st.types[i]));
         }
-        handles.add(new HandleTable.Handle(id, idx, name, ptr, nargs, conn));
+        handles.add(new HandleTable.Handle(id, name, function.kind(), statement, st.types, st.maxLength, conn));
         return new IdempotencyCache.Reply(Protocol.OK, 0, body.array());
     }
 
@@ -187,8 +207,9 @@ final class Dispatcher {
         return new IdempotencyCache.Reply(Protocol.OK, 0, b.array());
     }
 
-    private IdempotencyCache.Reply call(long conn, long token, byte[] p)
+    private IdempotencyCache.Reply call(long conn, int user, long token, Inbound request)
     {
+        final byte[] p = request.payload;
         final IdempotencyCache.Reply bad = text(Protocol.ERR_ARGS, "");
         if (p.length < 1) {
             return bad;
@@ -211,7 +232,7 @@ final class Dispatcher {
         // A resend is answered before the handle is looked up: it arrives on a
         // new connection, and the handle died with the old one.
         if (token != 0) {
-            final IdempotencyCache.Reply cached = cache.replay(token, name);
+            final IdempotencyCache.Reply cached = cache.replay(token, user, name);
             if (cached != null) {
                 Log.info("UDF_CALL replayed from the idempotency cache (token "
                         + Long.toUnsignedString(token) + ", " + cached.body().length + " bytes)");
@@ -220,44 +241,79 @@ final class Dispatcher {
         }
 
         final HandleTable.Handle h = handles.find(id, conn);
-        if (h == null || !h.name.equals(name) || h.nargs != in.length) {
+        if (h == null || !h.name.equals(name) || h.types.length != in.length) {
             return bad;
+        }
+        // A cancel that arrived between calls stops the next one.
+        if (h.cancelled.getAndSet(false)) {
+            return text(Protocol.ERR_BUSY, "cancelled");
         }
         final byte[][] vals = new byte[in.length][];
         for (int i = 0; i < in.length; i++) {
-            vals[i] = in[i].isNull() ? null : in[i].bytes();
+            if (in[i].isNull()) {
+                continue;
+            }
+            if (numeric(h.types[i]) && in[i].bytes().length != 8) {
+                return bad;
+            }
+            vals[i] = in[i].bytes();
         }
-        final byte[][] res = new byte[1][];
-        final int[] meta = new int[2];
-        final int rc = Native.call(h.nativePtr, vals, res, meta);
+        // Only the row refers to the values from here, so a function that has read one can let it go.
+        request.payload = null;
+        java.util.Arrays.fill(in, null);
 
-        final IdempotencyCache.Reply out;
-        switch (rc) {
-            case Native.CALL_OK:
-                out = tlv(meta[0], meta[1] != 0, res[0] != null ? res[0] : NONE);
-                break;
-            case Native.CALL_CORE_ERROR:
-                Log.warn(h.name + ": adapter reported an error for this call");
-                out = text(Protocol.ERR_CORE, "");
-                break;
-            case Native.CALL_CANCELLED_MID:
+        final Udf.Value result = run(h, new Udf.Row(h.types, vals));
+        if (result == null) {
+            // A cancel that arrived while the call ran is what stopped it.
+            if (h.cancelled.getAndSet(false)) {
                 Log.info(h.name + ": cancelled mid-call");
                 return text(Protocol.ERR_BUSY, "cancelled");
-            case Native.CALL_CANCELLED_BEFORE:
-                return text(Protocol.ERR_BUSY, "cancelled");
-            case Native.CALL_LIMIT:
+            }
+            Log.warn(h.name + ": the function reported an error for this call");
+            final IdempotencyCache.Reply failed = text(Protocol.ERR_CORE, "");
+            if (token != 0) {
+                cache.put(token, user, h.name, failed);
+            }
+            return failed;
+        }
+
+        final IdempotencyCache.Reply out;
+        if (h.kind == Udf.Kind.STR) {
+            if (result.isNull) {
+                out = tlv(Protocol.T_STRING, true, NONE);
+            } else if (result.string.length > h.maxLength) {
                 return text(Protocol.ERR_LIMIT, "");
-            case Native.CALL_INTERNAL:
-                return text(Protocol.ERR_INTERNAL, "");
-            case Native.CALL_NOTSUP:
-                return text(Protocol.ERR_NOTSUP, "");
-            default:
-                return bad;
+            } else {
+                out = tlv(Protocol.T_STRING, false, result.string);
+            }
+        } else {
+            final byte[] number = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(result.bits).array();
+            out = tlv(h.kind == Udf.Kind.INT ? Protocol.T_INT : Protocol.T_REAL, result.isNull, number);
         }
         if (token != 0) {
-            cache.put(token, h.name, out);
+            cache.put(token, user, h.name, out);
         }
         return out;
+    }
+
+    /** Runs one call on this thread; null when it failed. */
+    private static Udf.Value run(HandleTable.Handle h, Udf.Row row)
+    {
+        Cancel.enter(h.cancelled);
+        try {
+            return h.body.call(row);
+        } catch (Udf.Failed e) {
+            if (e.getMessage() != null) {
+                Log.warn(e.getMessage());
+            }
+        } catch (CoreException e) {
+            Log.warn(h.name + ": " + e.getMessage());
+        } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
+            Log.error(h.name + ": " + e);
+        } finally {
+            Cancel.leave();
+        }
+        return null;
     }
 
     private IdempotencyCache.Reply deinit(long conn, byte[] p)
@@ -267,7 +323,7 @@ final class Dispatcher {
         }
         final HandleTable.Handle h = handles.remove(Protocol.u64(p, 0), conn);
         if (h != null) {
-            Native.close(h.nativePtr);
+            h.body.close();
         }
         return text(Protocol.OK, "");
     }
@@ -286,7 +342,7 @@ final class Dispatcher {
     {
         final List<HandleTable.Handle> list = handles.removeOwner(conn);
         for (HandleTable.Handle h : list) {
-            Native.close(h.nativePtr);
+            h.body.close();
         }
         if (!list.isEmpty()) {
             Log.info("released " + list.size() + " statement handle(s) from connection " + conn);

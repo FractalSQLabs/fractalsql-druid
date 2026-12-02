@@ -29,6 +29,9 @@ public final class SelfTest {
         frames();
         cache();
         config();
+        users();
+        memory();
+        corpus();
         System.out.println(failures + " failure(s)");
         System.exit(failures == 0 ? 0 : 1);
     }
@@ -70,21 +73,65 @@ public final class SelfTest {
     {
         final IdempotencyCache c = new IdempotencyCache();
         final IdempotencyCache.Reply r = new IdempotencyCache.Reply(0, 0, new byte[] {1, 2, 3});
-        c.put(42, "fractal_x", r);
-        final IdempotencyCache.Reply hit = c.replay(42, "fractal_x");
+        final int user = 1000;
+        c.put(42, user, "fractal_x", r);
+        check("another user is not given the reply", c.replay(42, user + 1, "fractal_x") == null);
+        final IdempotencyCache.Reply hit = c.replay(42, user, "fractal_x");
         check("a stored reply is replayed", hit != null && hit.body().length == 3);
         check("a replay is a copy", hit != null && hit.body() != r.body());
-        check("another function name is a miss", c.replay(42, "fractal_y") == null);
-        check("another token is a miss", c.replay(43, "fractal_x") == null);
-        c.put(0, "fractal_x", r);
-        check("token 0 is never cached", c.replay(0, "fractal_x") == null);
+        check("another function name is a miss", c.replay(42, user, "fractal_y") == null);
+        check("another token is a miss", c.replay(43, user, "fractal_x") == null);
+        c.put(0, user, "fractal_x", r);
+        check("token 0 is never cached", c.replay(0, user, "fractal_x") == null);
         for (int i = 1; i <= IdempotencyCache.ENTRIES + 10; i++) {
-            c.put(1000 + i, "fractal_x", r);
+            c.put(1000 + i, user, "fractal_x", r);
         }
-        check("the oldest entry is evicted past 256", c.replay(1001, "fractal_x") == null);
-        check("a recent entry survives", c.replay(1000 + IdempotencyCache.ENTRIES + 10, "fractal_x") != null);
-        c.put(7, "fractal_x", new IdempotencyCache.Reply(0, 0, new byte[IdempotencyCache.ENTRY_MAX + 1]));
-        check("an oversize reply is not cached", c.replay(7, "fractal_x") == null);
+        check("the oldest entry is evicted past 256", c.replay(1001, user, "fractal_x") == null);
+        check("a recent entry survives", c.replay(1000 + IdempotencyCache.ENTRIES + 10, user, "fractal_x") != null);
+        c.put(7, user, "fractal_x", new IdempotencyCache.Reply(0, 0, new byte[IdempotencyCache.ENTRY_MAX + 1]));
+        check("an oversize reply is not cached", c.replay(7, user, "fractal_x") == null);
+    }
+
+    private static void users() throws Exception
+    {
+        final Path file = Files.createTempFile("fsqld-selftest", null);
+        try {
+            final int uid = (Integer) Files.getAttribute(file, "unix:uid");
+            check("a user principal gives its id", Platform.userIdsReadable(file)
+                    && Platform.userId(Files.getOwner(file)) == uid);
+        } finally {
+            Files.delete(file);
+        }
+    }
+
+    private static void memory()
+    {
+        final long mib = 1L << 20;
+        final Memory small = new Memory(180 * mib);
+        check("a small payload is not counted", small.share(Memory.LARGE) == 0 && small.fits(Memory.LARGE));
+        check("a payload the heap can serve fits", small.fits(24 * mib) && small.share(24 * mib) > 0);
+        check("one it cannot is refused", !small.fits(48 * mib));
+        check("no share is more than the whole budget", small.share(32 * mib) <= (180 - 16) * 1024);
+        check("the largest payload fits a 1 GiB heap", new Memory(1024 * mib).fits(Protocol.MAX_PAYLOAD)
+                && new Memory(1024 * mib).largest() == 80);
+        check("the largest payload a heap serves is the one that fits", small.fits(small.largest() * mib)
+                && !small.fits((small.largest() + 1) * mib));
+        check("the refusal names both sizes", small.refusal(48 * mib).contains("48 MiB")
+                && small.refusal(48 * mib).contains("180 MiB"));
+    }
+
+    private static void corpus() throws Exception
+    {
+        final String[][] cases = {
+            {"[[1,2],[3,4]]", "2"}, {"1,2;3,4;5,6", "3"}, {"[1,2];[3,4]", "2"}, {"1,2;;;3,4;", "2"},
+            {"[[1,2], [3,4], ]", "2"}, {"", "0"}, {"[[]]", "0"}, {"7", "1"},
+        };
+        boolean all = true;
+        for (String[] one : cases) {
+            final Parse.Corpus c = Parse.corpus(one[0].getBytes(StandardCharsets.US_ASCII), 0);
+            all &= c.rows() == Integer.parseInt(one[1]) && c.values().length == c.rows() * c.dim();
+        }
+        check("corpora of every shape have the rows and values they say", all);
     }
 
     private static void config() throws Exception
@@ -140,6 +187,14 @@ public final class SelfTest {
                     && (c.present & DaemonConfig.P_T2S_ATTEMPTS) != 0 && (c.present & DaemonConfig.P_TOKEN) == 0);
             check("booleans read like the environment", !c.reasoningAllowPlaintext && c.t2sUseReview);
             check("integers are read", c.t2sMaxAttempts == 3);
+
+            Files.writeString(conf, "socket_path = " + dir.resolve("s.sock") + "\nhmac_key_file = " + key
+                    + "\nmax_connections = 8x\n\tidle_timeout_secs\t=\t5s\nreasoning_model = m\t\n"
+                    + "reasoning_allow_plaintext = off\t\n");
+            final DaemonConfig lenient = DaemonConfig.load(conf);
+            check("a limit is read by its leading digits", lenient.maxConnections == 8 && lenient.idleTimeoutSecs == 5);
+            check("a tab ending a value is kept, and does not turn a boolean on",
+                    lenient.reasoningModel.equals("m\t") && !lenient.reasoningAllowPlaintext);
 
             Files.writeString(conf, "socket_path = /tmp/x.sock\n");
             boolean missing = false;

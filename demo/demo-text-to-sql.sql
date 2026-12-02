@@ -184,7 +184,8 @@ SELECT "passed" AS "review_passed", "review" AS "review" FROM "t2s_review";
 -- result rows.
 -- ---------------------------------------------------------------------------
 -- @call agent/data_analyst {"question": "How many line items are there per order on average? The table t2s_orders has columns id (long), customer_id (long), placed_at (varchar), status (varchar); the table t2s_order_items has columns id (long), order_id (long), sku (varchar), quantity (long), unit_cents (long).",
---                          "table_names": ["t2s_orders", "t2s_order_items"]} AS t2s_analysis;
+--                          "table_names": ["t2s_orders", "t2s_order_items"],
+--                          "auto_execute": 1} AS t2s_analysis;
 
 SELECT "generated_sql" AS "sql_text", "execution_status" FROM "t2s_analysis";
 

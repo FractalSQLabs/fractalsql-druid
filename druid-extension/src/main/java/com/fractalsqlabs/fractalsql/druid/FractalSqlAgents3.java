@@ -4,6 +4,7 @@
  */
 package com.fractalsqlabs.fractalsql.druid;
 
+import com.fractalsqlabs.fractalsql.core.CoreContext;
 import static com.fractalsqlabs.fractalsql.druid.FractalSqlAgents2.dfa;
 import static com.fractalsqlabs.fractalsql.druid.FractalSqlAgents2.drift;
 import static com.fractalsqlabs.fractalsql.druid.FractalSqlAgents2.integer;
@@ -37,7 +38,7 @@ import java.util.Map;
  * </ul>
  *
  * <p>Two of them drive the core through SQL rather than through a
- * native entry point -- the diversify monitor and the session
+ * direct call -- the diversify monitor and the session
  * diagnostics live on the node's own core context, and the SQL surface
  * reaches exactly that context.
  */
@@ -91,13 +92,10 @@ final class FractalSqlAgents3 {
         //    would have nothing to report. The audit therefore keeps
         //    its own context, turns the monitor on THERE, and reads the
         //    measurement back from it.
-        final long ctx = Native.newSovereign();
-        if (ctx == 0) {
-            throw new IllegalStateException("fractalsql: could not create a core context");
-        }
+        final CoreContext ctx = Core.newSovereign();
         try {
-            Native.diversifyEnable(ctx);
-            Native.diversifySetParams(ctx, 5, 0.15, 0.3, 0.5, 64, 256);
+            Core.diversifyEnable(ctx);
+            Core.diversifySetParams(ctx, 5, 0.15, 0.3, 0.5, 64, 256);
 
             // The catalogue the warm-up searches, as the core wants it:
             // one flat, row-major corpus.
@@ -144,15 +142,14 @@ final class FractalSqlAgents3 {
             if (!nearest.isEmpty()) {
                 final Object position = nearest.get(0).get("scan_pos");
                 if (position != null) {
-                    service.query("SELECT FRACTAL_ISOLATE_BACKGROUND("
-                            + (int) Math.round(asDouble(position, 0.0)) + ")");
+                    service.isolate(Math.round(asDouble(position, 0.0)));
                 }
             }
 
             // 4. The pure analytics: the diversity quotient the
             //    monitor measured, and the session diagnostics that
             //    explain it.
-            final double dq = Native.diversifyCurrentDq(ctx);
+            final double dq = Core.diversifyCurrentDq(ctx);
             final List<Map<String, Object>> diagnostics =
                     service.query("SELECT FRACTAL_EXPLAIN_RESULT() AS \"diagnostics\"");
 
@@ -163,8 +160,8 @@ final class FractalSqlAgents3 {
         } finally {
             // 5. Self-contained: the monitor goes back off, and the
             //    context goes with it.
-            Native.diversifyDisable(ctx);
-            Native.free(ctx);
+            Core.diversifyDisable(ctx);
+            Core.free(ctx);
         }
     }
 
@@ -194,8 +191,7 @@ final class FractalSqlAgents3 {
         // The two alphas the drift carries: the recent window's and the
         // baseline's.
         final double[] out = new double[FractalFn.OUT_SIZE];
-        NativeLoader.load();
-        Native.callFn(2, series, series.length, null, 0, null, 0, win, 0, 0, out);
+        Core.callFn(2, series, series.length, null, 0, null, 0, win, 0, 0, out);
         final double recentAlpha = out.length > 0 ? out[0] : 0.0;
         final double baselineAlpha = out.length > 1 ? out[1] : 0.0;
 
@@ -305,17 +301,11 @@ final class FractalSqlAgents3 {
         if (maxRetries < 1) {
             maxRetries = 1;
         }
-        final boolean autoExecute = integer(args, "auto_execute", 0) != 0;
+        final boolean autoExecute = FractalSqlAgents2.flag(args, "auto_execute");
+        final boolean strict = service.admitExecution("fractal_sql_agent", autoExecute);
 
         final List<String> tables = tableNames(args);
         final String schemaContext = schemaContext(service, tables);
-
-        // The operator's allowlist. The extension's own text-to-SQL tier
-        // reads it from the configuration; the agent reads it the same
-        // way, so one knob governs both.
-        final String allowed = reasoning.t2sAllowedStatements(null);
-        final boolean allowWrites = allowed != null
-                && allowed.trim().toLowerCase(java.util.Locale.ROOT).contains("insert");
 
         String generated = null;
         String feedback = null;
@@ -342,10 +332,12 @@ final class FractalSqlAgents3 {
                 feedback = "the answer did not contain a SQL statement";
                 continue;
             }
-            final String verb = leadingKeyword(sql);
-            if (!allowWrites && !"select".equals(verb)) {
-                feedback = "only SELECT statements are allowed, and the answer was a "
-                        + verb.toUpperCase() + " statement";
+            String refused = reasoning.statementRefusal(sql);
+            if (refused == null && strict) {
+                refused = FractalSqlStatementCheck.modelRefusal(sql);
+            }
+            if (refused != null) {
+                feedback = refused;
                 continue;
             }
             // A mechanical check: Druid's
@@ -370,7 +362,12 @@ final class FractalSqlAgents3 {
         Object rows = null;
         if (autoExecute && passed && generated != null) {
             try {
-                rows = service.query(generated);
+                final java.util.concurrent.atomic.AtomicBoolean truncated =
+                        new java.util.concurrent.atomic.AtomicBoolean();
+                rows = service.generatedRows(generated, truncated);
+                if (truncated.get()) {
+                    doc.put("result_truncated", true);
+                }
             } catch (Exception e) {
                 doc.put("execution_status", "execution_failed");
             }
@@ -498,25 +495,6 @@ final class FractalSqlAgents3 {
         return sql.replace("`", "\"");
     }
 
-    /** A statement's leading keyword, lowercased. */
-    private static String leadingKeyword(String sql)
-    {
-        final String s = sql == null ? "" : sql.trim();
-        int i = 0;
-        while (i < s.length()) {
-            final char c = s.charAt(i);
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '(') {
-                i++;
-                continue;
-            }
-            break;
-        }
-        final int start = i;
-        while (i < s.length() && Character.isLetter(s.charAt(i))) {
-            i++;
-        }
-        return s.substring(start, i).toLowerCase(java.util.Locale.ROOT);
-    }
 
     /** A number from a value that may be a Double, a Long or a String. */
     private static double asDouble(Object raw, double fallback)

@@ -6,6 +6,7 @@ EI_EXPOSE_REP com.fractalsqlabs.fractalsql.druid.FractalSearchAggregatorFactory
 EI_EXPOSE_REP com.fractalsqlabs.fractalsql.druid.FractalSqlService
 EI_EXPOSE_REP2 com.fractalsqlabs.fractalsql.druid.FractalSearchAggregatorFactory
 EI_EXPOSE_REP2 com.fractalsqlabs.fractalsql.druid.FractalSqlAgents
+EI_EXPOSE_REP2 com.fractalsqlabs.fractalsql.druid.FractalSqlIndex
 EI_EXPOSE_REP2 com.fractalsqlabs.fractalsql.druid.FractalSqlResource
 EI_EXPOSE_REP2 com.fractalsqlabs.fractalsql.druid.FractalSqlVectorizer
 RCN_REDUNDANT_NULLCHECK_OF_NONNULL_VALUE com.fractalsqlabs.fractalsql.druid.FractalJson

@@ -2,19 +2,23 @@
  * SPDX-FileCopyrightText: 2026 Daniel Gardiner d/b/a FractalSQLabs
  *
  * An LD_PRELOAD shim that makes socket calls fail or come back short, so the MCP server's retry and error arms are
- * taken. Only sockets are touched (never stdin, stdout or a file).
+ * taken. Only sockets are touched (never stdin, stdout or a file). A Java runtime moves a socket's bytes with read and
+ * write, so those take the recv and send faults too.
  *
  *   FSQL_FAULT="call=how/N[,call=how/N...]"
- *     call  recv send accept accept4 poll connect socket setsockopt
+ *     call  recv (also read) send (also write) accept poll connect socket setsockopt
  *     how   an errno name (EINTR EAGAIN ECONNRESET EPIPE ECONNABORTED EMFILE ENOMEM ETIMEDOUT EBADF), or "short"
  *           (recv and send transfer one byte), or "zero" (recv returns 0: the peer closed)
  *     N     every Nth call of that kind is the faulted one (default 3)
+ *   FSQL_FAULT_LOG=file   gets one line, the call's name, the first time each fault fires
  *
  *   cc -shared -fPIC -O1 -o syscall_fault.so syscall_fault.c -ldl
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <poll.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -23,8 +27,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { C_RECV, C_SEND, C_ACCEPT, C_ACCEPT4, C_POLL, C_CONNECT, C_SOCKET, C_SETSOCKOPT, C_COUNT };
-static const char *const kNames[C_COUNT] = { "recv", "send", "accept", "accept4", "poll", "connect", "socket", "setsockopt" };
+enum { C_RECV, C_SEND, C_ACCEPT, C_POLL, C_CONNECT, C_SOCKET, C_SETSOCKOPT, C_COUNT };
+static const char *const kNames[C_COUNT] = { "recv", "send", "accept", "poll", "connect", "socket", "setsockopt" };
 static struct { int err; int mode; long every; atomic_long n; } g_f[C_COUNT];   /* mode 0 off, 1 errno, 2 short, 3 zero */
 static atomic_int g_init;
 
@@ -65,13 +69,39 @@ static int is_socket(int fd)
     return fd > 2 && fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode);
 }
 
+typedef ssize_t (*write_fn)(int, const void *, size_t);
+
+static ssize_t real_write(int fd, const void *buf, size_t len)
+{
+    static write_fn real; if (!real) real = (write_fn) dlsym(RTLD_NEXT, "write");
+    return real(fd, buf, len);
+}
+
+static void note(int c)
+{
+    const char *path = getenv("FSQL_FAULT_LOG");
+    if (!path) return;
+    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0600);
+    if (fd < 0) return;
+    char line[32];
+    int n = snprintf(line, sizeof line, "%s\n", kNames[c]);
+    if (n > 0 && real_write(fd, line, (size_t) n) != n) { /* the runner reports the missing line */ }
+    close(fd);
+}
+
 /* 0: pass through; else the mode that fires now */
 static int fire(int c)
 {
     init();
     if (!g_f[c].mode) return 0;
     long n = atomic_fetch_add(&g_f[c].n, 1) + 1;
-    return (n % g_f[c].every == 0) ? g_f[c].mode : 0;
+    if (n % g_f[c].every != 0) return 0;
+    if (n == g_f[c].every) {
+        int saved = errno;
+        note(c);
+        errno = saved;
+    }
+    return g_f[c].mode;
 }
 
 
@@ -109,15 +139,6 @@ int accept(int fd, struct sockaddr *a, socklen_t *l)
     return real(fd, a, l);
 }
 
-int accept4(int fd, struct sockaddr *a, socklen_t *l, int flags)
-{
-    typedef int (*fn_t)(int, struct sockaddr *, socklen_t *, int);
-    static fn_t real; if (!real) real = (fn_t) dlsym(RTLD_NEXT, "accept4");
-    int m = fire(C_ACCEPT4);
-    if (m == 1) { errno = g_f[C_ACCEPT4].err; return -1; }
-    return real(fd, a, l, flags);
-}
-
 int poll(struct pollfd *fds, nfds_t n, int timeout)
 {
     typedef int (*fn_t)(struct pollfd *, nfds_t, int);
@@ -152,4 +173,27 @@ int setsockopt(int fd, int lvl, int opt, const void *v, socklen_t l)
     int m = fire(C_SETSOCKOPT);
     if (m == 1) { errno = g_f[C_SETSOCKOPT].err; return -1; }
     return real(fd, lvl, opt, v, l);
+}
+
+ssize_t read(int fd, void *buf, size_t len)
+{
+    typedef ssize_t (*fn_t)(int, void *, size_t);
+    static fn_t real; if (!real) real = (fn_t) dlsym(RTLD_NEXT, "read");
+    if (is_socket(fd)) {
+        int m = fire(C_RECV);
+        if (m == 1) { errno = g_f[C_RECV].err; return -1; }
+        if (m == 2 && len > 1) len = 1;
+        if (m == 3) return 0;
+    }
+    return real(fd, buf, len);
+}
+
+ssize_t write(int fd, const void *buf, size_t len)
+{
+    if (is_socket(fd)) {
+        int m = fire(C_SEND);
+        if (m == 1) { errno = g_f[C_SEND].err; return -1; }
+        if (m == 2 && len > 1) len = 1;
+    }
+    return real_write(fd, buf, len);
 }

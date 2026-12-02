@@ -11,7 +11,7 @@ allowed_uids  = 1000
 
 # The model provider. Uncomment and set your endpoint; see docs/reasoning-setup.md for Bedrock, Azure
 # OpenAI, Vertex AI and local runtimes.
-#reasoning_plugin = /usr/lib/fractalsql-druid/fractalsqld/fractalsql-reasoning-http.so
+#reasoning_plugin = /usr/lib/fractalsql-druid/fractalsqld/fractalsql-reasoning-http.jar
 #reasoning_url    = https://api.openai.com/v1/chat/completions
 #reasoning_token  = sk-...
 #reasoning_model  = gpt-4o-mini
@@ -19,5 +19,5 @@ allowed_uids  = 1000
 #embed_model      = text-embedding-3-small
 
 # The enterprise tier (licensed): the library and the chain file.
-#enterprise_lib         = /usr/lib/fractalsql-druid/fractalsqld/enterprise/libfractalsql-enterprise-sovereign-c.so
+#enterprise_lib         = /usr/lib/fractalsql-druid/fractalsqld/enterprise/libfractalsql-enterprise-sovereign-java.jar
 #enterprise_ledger_path = /var/lib/fractalsql/fractalsql_ledger.dat

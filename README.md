@@ -52,7 +52,9 @@ Depending on your role, you'll want to start in different places:
 - **AI Engineer**: You want to improve RAG quality and reasoning.
   → Start with **[docs/features.md](docs/features.md)** and **[docs/reasoning-setup.md](docs/reasoning-setup.md)**.
 - **DBA / Security Architect**: You care about stability, safety, and access control.
-  → See the **[Safety & Governance guide](docs/text-to-sql-setup.md#secure-it-authorization-vs-correctness)**.
+  → See the **[Safety & Governance guide](docs/text-to-sql-setup.md#secure-it-authorization-vs-correctness)**,
+  [security on a cluster with authentication](docs/druid-integration.md#26-security-on-a-cluster-with-authentication)
+  and [signed calls](docs/druid-integration.md#signed-calls-guarded-functions-in-sql).
 - **Product Developer**: You want to build agentic features quickly.
   → Run the **[Docker Demo](docs/docker-demo.md)**, then pick a **[Starter Kit](docs/starter-kits.md)**.
 - **Tool Builder / Platform Engineer**: You want Claude Desktop, Cursor, Windsurf,
@@ -90,7 +92,7 @@ Claude Code, LangChain, LlamaIndex, CrewAI, the Vercel AI SDK -- under any
 deployment topology from a local cluster to enterprise cloud reasoning
 backends; see [Deployment topologies](docs/mcp-plugin.md#deployment-topologies).
 See [MCP Plugin](docs/mcp-plugin.md) for the client-facing quickstart and
-[mcp/README.md](mcp/README.md) for building and deploying the server binary.
+[mcp/README.md](mcp/README.md) for building and deploying the server.
 
 Reasoning is opt-in and provider-pluggable: the `fractalsql-reasoning-http`
 plugin speaks the OpenAI chat-completions wire format, so any OpenAI-compatible
@@ -108,9 +110,10 @@ endpoints on the broker for the agents, text-to-SQL and the vectorizer.
 enterprise ledger.
 
 FractalSQL for Apache Druid ships as a **Druid extension**: a JAR that a
-Druid node loads through `druid.extensions.loadList`. The JAR carries a
-JNI shim linked against the pure-C FractalSQL core, so the per-row functions
-and the `fractal_search_distance` aggregate run inside the Druid process.
+Druid node loads through `druid.extensions.loadList`. The JAR is Java
+throughout and carries the FractalSQL core, so the per-row functions and the
+`fractal_search_distance` aggregate run inside the Druid process with no native
+library to load.
 
 ```bash
 # Build the extension and run the whole gate suite against a real Druid
@@ -144,7 +147,7 @@ ORDER BY "dist" ASC
 LIMIT 10;
 ```
 
-**How the tiers are served on Druid.** The per-row functions (68 of them) are Druid
+**How the tiers are served on Druid.** The per-row functions (78 of them) are Druid
 SQL expressions, and `fractal_search_distance` is a Druid SQL aggregate. The operations that need
 to run a query or hold state (the agents, text-to-SQL, the vectorizer, the table-backed
 searches) are HTTP endpoints under `/fractalsql`. Reasoning, embedding and the enterprise
@@ -156,7 +159,8 @@ install and test details. **[Getting Started](docs/getting-started.md)**
 walks through the whole thing.
 
 Apache Druid supports Linux and macOS, so those are the platforms the
-extension ships for: x86-64 and ARM64 on each.
+extension ships for. Every package is pure Java and runs on x86-64 and ARM64
+alike, so there is one download per platform.
 
 ---
 
@@ -178,16 +182,17 @@ extension JAR, and a Community deployment needs none of it.
 
 ## 📊 Compatibility & License
 
-| Apache Druid | Java | Linux amd64 | Linux arm64 | macOS |
-| --- | --- | :---: | :---: | :---: |
-| 38 | 21, 25 | ✓ | ✓ | ✓ |
-| 37 | 17 | ✓ | ✓ | ✓ |
+| Apache Druid | Java | Linux | macOS |
+| --- | --- | :---: | :---: |
+| 38 | 21, 25 | ✓ | ✓ |
+| 37 | 17 | ✓ | ✓ |
 
 `fractalsqld` runs on Java 17 or newer.
 
-The extension is a JAR loaded through `druid.extensions.loadList`. It
-carries a native payload for each supported platform (x86-64 and ARM64 on
-Linux and macOS) and loads the one that matches the JVM.
+The extension is a JAR loaded through `druid.extensions.loadList`. It holds
+no native code, so the same file serves every supported platform. The
+same is true of `fractalsqld` and the MCP server: everything is Java, so
+each package runs on both x86-64 and ARM64, on Linux and on macOS.
 
 **License**: Apache-2.0. See `LICENSE`. Third-party components are under
 their own permissive licenses (BSD-2-Clause, MIT, and others) --

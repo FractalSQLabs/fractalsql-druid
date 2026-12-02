@@ -424,7 +424,8 @@ SELECT fractal_diversify_disable();
 -- ]};
 
 -- @call agent/data_analyst {"question": "total amount spent per category in ag_data",
---                           "table_names": "[\"ag_data\"]", "max_retries": 3} AS ag_analyst;
+--                           "table_names": "[\"ag_data\"]", "max_retries": 3,
+--                          "auto_execute": 1} AS ag_analyst;
 
 SELECT "question" AS "question", "generated_sql" AS "generated_sql",
        "execution_status" AS "execution_status"

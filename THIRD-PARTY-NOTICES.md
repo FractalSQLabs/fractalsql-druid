@@ -38,7 +38,7 @@ POSSIBILITY OF SUCH DAMAGE.
 -------------------------------------------------------------------------------
 
 ### 2. LuaJIT PRNG (lj_prng.c)
-Component: Tausworthe-223 pseudo-random number generator, ported to C from LuaJIT's lj_prng.c and baked into the vendored core archive. The LuaJIT runtime itself is not linked.
+Component: Tausworthe-223 pseudo-random number generator, derived from LuaJIT's lj_prng.c and part of the vendored engine jar. The LuaJIT runtime itself is not included.
 Source: https://luajit.org/
 License: MIT License
 
@@ -64,46 +64,10 @@ THE SOFTWARE.
 
 -------------------------------------------------------------------------------
 
-### 3. libcurl
-Component: bundled inside the vendored fractalsql-reasoning-http plugin
-(include/<os>-<arch>/fractalsql-reasoning-http.so), which this
-package stages directly into its own deb/rpm output (see package.sh).
-Source: https://curl.se/
-License: curl license (MIT/X derivative)
+### 3. Algorithm Attributions (Original Implementations)
 
-Linkage by platform (inherited from fractalsql-reasoning-http's own build):
-  - Linux:   dynamically linked against the distro-provided libcurl;
-             not bundled into the shipped .so.
-  - Darwin:  dynamically linked against the system-provided libcurl;
-             not bundled into the shipped .so.
-
-Copyright (c) 1996 - 2026, Daniel Stenberg, <daniel@haxx.se>, and many
-contributors, see the THANKS file.
-
-All rights reserved.
-
-Permission to use, copy, modify, and distribute this software for any purpose
-with or without fee is hereby granted, provided that the above copyright
-notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF THIRD PARTY RIGHTS. IN
-NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
-DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
-OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
-OR OTHER DEALINGS IN THE SOFTWARE.
-
-Except as contained in this notice, the name of a copyright holder shall not
-be used in advertising or otherwise to promote the sale, use or other dealings
-in this Software without prior written authorization of the copyright holder.
-
--------------------------------------------------------------------------------
-
-### 4. Algorithm Attributions (Original Implementations)
-
-The vendored core artifact (v2.x, community-sovereign) includes several
-components that are ORIGINAL C implementations of published algorithms/
+The vendored engine (v2.x, community-sovereign) includes several
+components that are ORIGINAL implementations of published algorithms/
 methods, not ports or incorporations of existing third-party source code
 -- so no third-party license text applies. Listed here as academic
 attribution for the published method each implementation follows, per

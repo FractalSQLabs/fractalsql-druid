@@ -196,6 +196,21 @@ public class DruidWriteTest {
     // -- the vectorizer ---------------------------------------------------------------------------------
 
     @Test
+    void aRowWhoseWriteFailedIsEmbeddedAndWrittenAgain() throws Exception
+    {
+        vectorizer.create("src", "txt", "emb", "id", null);
+        submit = "error";
+        assertThrows(Exception.class, () -> vectorizer.processQueue(10));
+        final int id = (Integer) vectorizer.list().get(0).get("id");
+        assertEquals(0, ((Number) vectorizer.status(id).get("done")).intValue());
+        assertTrue(String.valueOf(vectorizer.status(id).get("last_error")).contains("the write to src_embeddings failed"));
+        submit = "ok";
+        assertEquals(4, ((Number) vectorizer.processQueue(10).get("embedded")).intValue());
+        assertEquals(4, ((Number) vectorizer.status(id).get("done")).intValue());
+        assertEquals(0, ((Number) vectorizer.processQueue(10).get("embedded")).intValue());
+    }
+
+    @Test
     void creatingAndManagingVectorizers()
     {
         assertThrows(IllegalArgumentException.class, () -> vectorizer.create("bad name", "txt", "emb", "id", null));

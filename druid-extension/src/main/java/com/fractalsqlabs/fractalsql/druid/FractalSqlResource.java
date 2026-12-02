@@ -5,14 +5,22 @@
 package com.fractalsqlabs.fractalsql.druid;
 
 import com.google.inject.Inject;
+import org.apache.druid.math.expr.Expr;
+import org.apache.druid.math.expr.ExprEval;
+import org.apache.druid.math.expr.ExprMacroTable;
+import org.apache.druid.math.expr.InputBindings;
+import org.apache.druid.server.security.AuthorizerMapper;
 
+import javax.servlet.http.HttpServletRequest;
 import javax.ws.rs.Consumes;
 import javax.ws.rs.GET;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
 import javax.ws.rs.Produces;
+import javax.ws.rs.core.Context;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +48,10 @@ public class FractalSqlResource {
     private final FractalSqlEnterprise enterprise;
     private final FractalSqlSessions sessions;
 
+    private final FractalSqlCore core;
+    private final FractalSqlDaemon daemon;
+    private final AuthorizerMapper authorizers;
+
     @Inject
     public FractalSqlResource(
             FractalSqlService service,
@@ -48,8 +60,15 @@ public class FractalSqlResource {
             FractalSqlVectorizer vectorizer,
             FractalSqlIndex index,
             FractalSqlEnterprise enterprise,
-            FractalSqlSessions sessions)
+            FractalSqlSessions sessions,
+            FractalSqlCore core,
+            FractalSqlDaemon daemon,
+            AuthorizerMapper authorizers)
     {
+        this.core = core;
+        this.daemon = daemon;
+        this.authorizers = authorizers;
+        service.setSessions(sessions);
         this.service = service;
         this.agents = agents;
         this.reasoning = reasoning;
@@ -75,7 +94,13 @@ public class FractalSqlResource {
     @Path("/portfolio")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response portfolio(String body)
+    public Response portfolio(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, FractalSqlAccess.Need.USE,
+                () -> portfolio(body));
+    }
+
+    private Response portfolio(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -124,7 +149,13 @@ public class FractalSqlResource {
     @GET
     @Path("/health")
     @Produces(MediaType.APPLICATION_JSON)
-    public Response health()
+    public Response health(@Context HttpServletRequest request)
+    {
+        return guarded(request, FractalSqlAccess.Need.USE,
+                () -> health());
+    }
+
+    private Response health()
     {
         try {
             return Response.ok(service.mapper().writeValueAsString(service.health()))
@@ -144,7 +175,13 @@ public class FractalSqlResource {
     @Path("/reason")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response reason(String body)
+    public Response reason(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, FractalSqlAccess.Need.USE,
+                () -> reason(body));
+    }
+
+    private Response reason(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -183,7 +220,13 @@ public class FractalSqlResource {
     @Path("/review")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response review(String body)
+    public Response review(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, FractalSqlAccess.Need.USE,
+                () -> review(body));
+    }
+
+    private Response review(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -222,7 +265,13 @@ public class FractalSqlResource {
     @Path("/embed")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response embed(String body)
+    public Response embed(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, FractalSqlAccess.Need.USE,
+                () -> embed(body));
+    }
+
+    private Response embed(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -254,7 +303,14 @@ public class FractalSqlResource {
     @GET
     @Path("/schema-context")
     @Produces(MediaType.APPLICATION_JSON)
-    public Response schemaContext(@javax.ws.rs.QueryParam("datasource") String datasource)
+    public Response schemaContext(@Context HttpServletRequest request,
+            @javax.ws.rs.QueryParam("datasource") String datasource)
+    {
+        return guarded(request, FractalSqlAccess.Need.USE,
+                () -> schemaContext(datasource));
+    }
+
+    private Response schemaContext(String datasource)
     {
         try {
             return Response.ok(service.mapper().writeValueAsString(service.schemaContext(datasource)))
@@ -281,7 +337,13 @@ public class FractalSqlResource {
     @Path("/search/explore")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response searchExplore(String body)
+    public Response searchExplore(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, FractalSqlAccess.Need.USE,
+                () -> searchExplore(body));
+    }
+
+    private Response searchExplore(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -293,18 +355,7 @@ public class FractalSqlResource {
             }
             // Scout's shape: the walk off and the final population
             // returned, so the picks can be matched back to the rows.
-            String params = string(args, "params");
-            if (params == null || params.trim().isEmpty()) {
-                params = "{}";
-            }
-            params = params.trim();
-            if (params.startsWith("{")) {
-                params = params.substring(1, params.length() - 1).trim();
-            }
-            if (!params.isEmpty()) {
-                params = "," + params;
-            }
-            params = "{\"walk\":0,\"return_population\":true,\"bound_clipping\":true" + params + "}";
+            final String params = service.exploreParams(string(args, "params"));
             final Object result = service.searchExplore(
                     datasource,
                     column,
@@ -330,7 +381,13 @@ public class FractalSqlResource {
     @Path("/search/telemetry")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response searchTelemetry(String body)
+    public Response searchTelemetry(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, FractalSqlAccess.Need.USE,
+                () -> searchTelemetry(body));
+    }
+
+    private Response searchTelemetry(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -371,7 +428,13 @@ public class FractalSqlResource {
     @Path("/index")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response index(String body)
+    public Response index(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, need(body, "info", "list", "candidates", "search"),
+                () -> index(body));
+    }
+
+    private Response index(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -440,7 +503,13 @@ public class FractalSqlResource {
     @Path("/chunk")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response chunk(String body)
+    public Response chunk(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, FractalSqlAccess.Need.USE,
+                () -> chunk(body));
+    }
+
+    private Response chunk(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -471,7 +540,13 @@ public class FractalSqlResource {
     @Path("/vectorizer")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response vectorizer(String body)
+    public Response vectorizer(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, need(body, "list", "status"),
+                () -> vectorizer(body));
+    }
+
+    private Response vectorizer(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -531,7 +606,13 @@ public class FractalSqlResource {
     @Path("/ledger")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response ledger(String body)
+    public Response ledger(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, need(body, "truth_count", "shadow_count", "verify", "audit_unpack", "status"),
+                () -> ledger(body));
+    }
+
+    private Response ledger(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -588,7 +669,13 @@ public class FractalSqlResource {
     @Path("/text-to-sql")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response textToSql(String body)
+    public Response textToSql(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, FractalSqlAccess.Need.USE,
+                () -> textToSql(body));
+    }
+
+    private Response textToSql(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -648,6 +735,13 @@ public class FractalSqlResource {
                             + " statement, and the operator's allowlist (" + allowed + ") does not permit it";
                     result.put("valid", Boolean.FALSE);
                     result.put("error", feedback);
+                    continue;
+                }
+                final String refused = reasoning.statementRefusal(druidSql);
+                if (refused != null) {
+                    feedback = refused;
+                    result.put("valid", Boolean.FALSE);
+                    result.put("error", refused);
                     continue;
                 }
                 if (review) {
@@ -786,7 +880,14 @@ public class FractalSqlResource {
     @Path("/agent/{name}")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response agent(@javax.ws.rs.PathParam("name") String name, String body)
+    public Response agent(@Context HttpServletRequest request, @javax.ws.rs.PathParam("name") String name,
+            String body)
+    {
+        return guarded(request, "feedback_audit".equals(name) ? FractalSqlAccess.Need.MANAGE : FractalSqlAccess.Need.USE,
+                () -> agent(name, body));
+    }
+
+    private Response agent(String name, String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -838,7 +939,13 @@ public class FractalSqlResource {
     @Path("/search/trajectory")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response searchTrajectory(String body)
+    public Response searchTrajectory(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, FractalSqlAccess.Need.USE,
+                () -> searchTrajectory(body));
+    }
+
+    private Response searchTrajectory(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -881,7 +988,13 @@ public class FractalSqlResource {
     @Path("/search/hybrid")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response searchHybrid(String body)
+    public Response searchHybrid(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, FractalSqlAccess.Need.USE,
+                () -> searchHybrid(body));
+    }
+
+    private Response searchHybrid(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -926,7 +1039,13 @@ public class FractalSqlResource {
     @Path("/search/cross-modal")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response searchCrossModal(String body)
+    public Response searchCrossModal(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, FractalSqlAccess.Need.USE,
+                () -> searchCrossModal(body));
+    }
+
+    private Response searchCrossModal(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -1027,7 +1146,13 @@ public class FractalSqlResource {
     @Path("/boxcount")
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public Response boxcount(String body)
+    public Response boxcount(@Context HttpServletRequest request, String body)
+    {
+        return guarded(request, FractalSqlAccess.Need.USE,
+                () -> boxcount(body));
+    }
+
+    private Response boxcount(String body)
     {
         try {
             @SuppressWarnings("unchecked")
@@ -1049,6 +1174,179 @@ public class FractalSqlResource {
             return error(400, e.getMessage());
         } catch (Exception e) {
             return error(500, "could not count the boxes: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Calls one of the functions that queries may not call on a cluster with authorization, for a caller who holds the
+     * permission it asks for.
+     *
+     * <p>Body: {@code {"function": "fractal_ledger_flush", "args": [...]}}, with the arguments in the function's order.
+     * The answer is {@code {"result": ...}}.
+     */
+    @POST
+    @Path("/call")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response call(@Context HttpServletRequest request, String body)
+    {
+        Map<?, ?> parsed = null;
+        try {
+            parsed = service.mapper().readValue(body, Map.class);
+        } catch (Exception e) {
+            // refused below, once the caller has been checked
+        }
+        final String function = parsed == null || parsed.get("function") == null
+                ? "" : parsed.get("function").toString().toUpperCase(java.util.Locale.ROOT);
+        final Object args = parsed == null ? null : parsed.get("args");
+        final Object query = parsed == null ? null : parsed.get("query");
+        final FractalSqlAccess.Need need = FractalSqlAccess.needOf(function);
+        return guarded(request, need == null ? FractalSqlAccess.Need.USE : need, () -> {
+            if (need == null) {
+                return error(400, "the request needs a \"function\" that asks for a permission; call any other with SQL");
+            }
+            if (args != null && !(args instanceof List)) {
+                return error(400, "\"args\" is a JSON array");
+            }
+            if (query != null) {
+                return args == null ? evaluateEachRow(FractalFn.byName(function), query.toString())
+                        : error(400, "the request has \"args\" for one call or a \"query\" for a call per row, not both");
+            }
+            return evaluate(FractalFn.byName(function), args == null ? List.of() : (List<?>) args);
+        });
+    }
+
+    /** The most rows one request calls a function for. */
+    static final int MAX_CALL_ROWS = 10_000;
+
+    /**
+     * Calls a function once for each row of a query, the row's columns as the arguments in order. The query runs with
+     * the caller's credentials, so it reads only what they may read, and nothing is run unless all its rows fit.
+     */
+    private Response evaluateEachRow(FractalFn.Spec spec, String query)
+    {
+        final List<List<Object>> rows = new ArrayList<>();
+        final boolean[] more = new boolean[1];
+        try {
+            service.forEachValues(query, row -> {
+                if (rows.size() == MAX_CALL_ROWS) {
+                    more[0] = true;
+                    return FractalSqlReads.Take.STOP;
+                }
+                rows.add(row);
+                return FractalSqlReads.Take.KEEP;
+            });
+        } catch (Exception e) {
+            return error(400, "could not read the rows: " + e.getMessage());
+        }
+        if (more[0]) {
+            return error(400, "the query gives more than " + MAX_CALL_ROWS + " rows; narrow it or send them in parts");
+        }
+        if (!rows.isEmpty() && rows.get(0).size() != spec.arity()) {
+            return error(400, spec.sqlName() + "() takes " + spec.arity() + " arguments, and the query selects "
+                    + rows.get(0).size() + " columns");
+        }
+        final List<Object> results = new ArrayList<>(rows.size());
+        for (List<Object> row : rows) {
+            try {
+                results.add(valueOfCall(spec, row));
+            } catch (Exception e) {
+                return error(400, "row " + (results.size() + 1) + " of " + rows.size() + " failed, after "
+                        + results.size() + " calls had run: " + e.getMessage());
+            }
+        }
+        final Map<String, Object> result = new LinkedHashMap<>();
+        result.put("calls", results.size());
+        result.put("results", results);
+        try {
+            return ok(result);
+        } catch (Exception e) {
+            return error(500, "the calls ran, but their results could not be written: " + e.getMessage());
+        }
+    }
+
+    private Response evaluate(FractalFn.Spec spec, List<?> args)
+    {
+        if (args.size() != spec.arity()) {
+            return error(400, spec.sqlName() + "() takes " + spec.arity() + " arguments, got " + args.size());
+        }
+        try {
+            final Map<String, Object> result = new LinkedHashMap<>();
+            result.put("result", valueOfCall(spec, args));
+            return ok(result);
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return error(400, e.getMessage());
+        } catch (Exception e) {
+            return error(500, "the call failed: " + e.getMessage());
+        }
+    }
+
+    /** One call of a function on constant arguments, on this node. */
+    private Object valueOfCall(FractalFn.Spec spec, List<?> args)
+            throws com.fasterxml.jackson.core.JsonProcessingException
+    {
+        final List<Expr> expressions = new ArrayList<>(args.size());
+        for (Object arg : args) {
+            expressions.add(literal(arg));
+        }
+        final ExprMacroTable.ExprMacro macro = new ExprMacroTable.ExprMacro() {
+            @Override
+            public String name()
+            {
+                return spec.nativeName();
+            }
+
+            @Override
+            public Expr apply(List<Expr> a)
+            {
+                return new FractalExpr(this, spec, a, reasoning, service.config(), sessions, core, enterprise,
+                        daemon, index);
+            }
+        };
+        return macro.apply(expressions).eval(InputBindings.nilBindings()).value();
+    }
+
+    private Expr literal(Object arg) throws com.fasterxml.jackson.core.JsonProcessingException
+    {
+        if (arg == null) {
+            return ExprEval.of((String) null).toExpr();
+        }
+        if (arg instanceof Integer || arg instanceof Long) {
+            return ExprEval.of(((Number) arg).longValue()).toExpr();
+        }
+        if (arg instanceof Number) {
+            return ExprEval.of(((Number) arg).doubleValue()).toExpr();
+        }
+        if (arg instanceof Boolean) {
+            return ExprEval.of(((Boolean) arg) ? 1L : 0L).toExpr();
+        }
+        return ExprEval.of(arg instanceof String ? (String) arg : service.mapper().writeValueAsString(arg)).toExpr();
+    }
+
+    /** Serves the request for a caller Druid grants the permission, with their credentials at hand while it does. */
+    private Response guarded(HttpServletRequest request, FractalSqlAccess.Need need,
+            java.util.function.Supplier<Response> work)
+    {
+        if (!FractalSqlAccess.allows(request, need, authorizers)) {
+            return error(403, "this needs " + need.describe());
+        }
+        // What the request reads from Druid is counted against the node's memory ceiling until it is answered.
+        try (FractalSqlAccess.Serving serving = FractalSqlAccess.serving(request, need);
+                FractalSqlReads.Hold held = service.holdReads()) {
+            return work.get();
+        }
+    }
+
+    /** The permission an action asks for: any action that is not one of the reading ones changes something. */
+    private FractalSqlAccess.Need need(String body, String... reading)
+    {
+        try {
+            final Map<?, ?> args = service.mapper().readValue(body, Map.class);
+            final Object action = args == null ? null : args.get("action");
+            return action == null || List.of(reading).contains(action.toString())
+                    ? FractalSqlAccess.Need.USE : FractalSqlAccess.Need.MANAGE;
+        } catch (com.fasterxml.jackson.core.JsonProcessingException | IllegalArgumentException e) {
+            return FractalSqlAccess.Need.USE;   // an unreadable or missing body does nothing but earn its refusal
         }
     }
 

@@ -5,11 +5,9 @@
   Produces the JAR that a Druid node loads via druid.extensions.loadList.
   The JAR carries:
     - the extension classes (DruidModule + Calcite operator bridges)
-    - a JNI shim, linked against the UNMODIFIED vendored core archive in
-      ../include/<os>-<arch>/, shipped as a per-platform native payload
+    - the engine's classes, from ../include/common/ (Java, no native code)
 
-  The core in ../include/ is a core library and is never edited or
-  rebuilt here; this module only links against the shipped drop.
+  The jar in ../include/common/ is never edited or rebuilt here.
 -->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -18,7 +16,7 @@
 
   <groupId>com.fractalsqlabs</groupId>
   <artifactId>fractalsql-druid</artifactId>
-  <version>2.0.0</version>
+  <version>2.1.0</version>
   <packaging>jar</packaging>
 
   <name>FractalSQL for Apache Druid</name>
@@ -36,8 +34,7 @@
     <!-- Built against Druid 38; the same sources compile and pass their tests against 37 (-Ddruid.version=37.0.0). -->
     <druid.version>38.0.0</druid.version>
     <junit.version>5.10.2</junit.version>
-    <!-- The payload directory the unit tests load from; override with -Dfsql.platform=<os>-<arch> on another platform. -->
-    <fsql.platform>linux-x86_64</fsql.platform>
+    <fsql.core.version>2.0.29</fsql.core.version>
     <!-- Empty by default; the JaCoCo agent (coverage mode) fills it, and surefire's argLine below keeps it. -->
     <argLine></argLine>
   </properties>
@@ -49,6 +46,18 @@
       copies (druid.extensions.useExtensionClassloaderFirst defaults to
       false, so our classes lose to Druid's on a clash).
     -->
+    <!-- The engine, in Java: the jar that ships in include/common, beside the other engine
+         binaries, so the build needs no repository for it. Its classes are packed into the
+         extension jar, because Druid loads one jar; optional, so that nothing depending on
+         this artifact has to resolve it. -->
+    <dependency>
+      <groupId>com.fractalsqlabs</groupId>
+      <artifactId>libfractalsql-community-sovereign-java</artifactId>
+      <version>${fsql.core.version}</version>
+      <scope>system</scope>
+      <systemPath>${project.basedir}/../include/common/libfractalsql-community-sovereign-java.jar</systemPath>
+      <optional>true</optional>
+    </dependency>
     <dependency>
       <groupId>org.apache.druid</groupId>
       <artifactId>druid-sql</artifactId>
@@ -77,24 +86,6 @@
   </dependencies>
 
   <build>
-    <resources>
-      <resource>
-        <directory>src/main/resources</directory>
-      </resource>
-      <!-- The built JNI shim is staged here by build-native-linux.sh (build_test.sh gate 11),
-           under native/<os>-<arch>/fractalsql-jni.<ext>, and is packaged
-           into the JAR so a Druid node can load it from its own artifact.
-
-           A SOURCE directory, not target/: "mvn clean" wipes target/,
-           and a clean would take the per-platform payloads with it.
-           leaving the JAR able to serve only the platform that happened
-           to be rebuilt afterwards. -->
-      <resource>
-        <directory>src/main/native-resources</directory>
-        <filtering>false</filtering>
-      </resource>
-    </resources>
-
     <plugins>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
@@ -112,14 +103,53 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
         <version>3.2.5</version>
-        <configuration>
-          <!-- The native bridge is loaded from target/native-resources in
-               development; the packaged JAR loads it from its own
-               resource path. NativeLoader handles both.
-               The value is quoted: surefire splits argLine on spaces, and
-               a checkout path can contain them. -->
-          <argLine>@{argLine} "-Dfsql.native.path=${project.basedir}/src/main/native-resources/native/${fsql.platform}"</argLine>
-        </configuration>
+      </plugin>
+
+      <!-- The engine's classes go into the extension jar at packaging time, and are cleared
+           again when the next build starts, so compiling, analysis and coverage see only
+           this module's classes. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-clean-plugin</artifactId>
+        <version>3.4.1</version>
+        <executions>
+          <execution>
+            <id>clear-engine-classes</id>
+            <phase>initialize</phase>
+            <goals>
+              <goal>clean</goal>
+            </goals>
+            <configuration>
+              <excludeDefaultDirectories>true</excludeDefaultDirectories>
+              <filesets>
+                <fileset>
+                  <directory>${project.build.outputDirectory}/com/fractalsqlabs/fractalsql/core</directory>
+                </fileset>
+              </filesets>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <version>3.6.1</version>
+        <executions>
+          <execution>
+            <id>pack-engine-classes</id>
+            <phase>prepare-package</phase>
+            <goals>
+              <goal>unpack-dependencies</goal>
+            </goals>
+            <configuration>
+              <includeArtifactIds>libfractalsql-community-sovereign-java</includeArtifactIds>
+              <excludes>META-INF/**</excludes>
+              <outputDirectory>${project.build.outputDirectory}</outputDirectory>
+              <overWriteReleases>true</overWriteReleases>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
 
       <plugin>

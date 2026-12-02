@@ -18,40 +18,41 @@ running, and deploying the server.
 ## What's in this directory
 
     mcp/
-      Makefile                    POSIX build (g++ or clang, make)
+      Makefile                    builds the server (a JDK 17 or newer, and make)
+      fractalsql-druid-mcp.sh     the launcher the build puts in front of the server's jar
       .mcp-schema-lock            committed tool-surface integrity hash
       .mcp-safety-annotations-lock  committed safety-annotation hash
       manifest.json               distribution manifest
       RUN.txt                     how to start the server: where it is, its settings, stdio and HTTP(S)
-      src/                        C++17 sources
-        main.cpp                  CLI flags, configuration from the environment
-        jsonrpc_server.cpp        JSON-RPC dispatch, cancellation, shutdown
-        db.h                      per-session connections, bootstrap, version guard
-        tool_registry.cpp         tool table and the shared error taxonomy
-        adapters/                 discovery | cognition | agency | analytics |
-                                  enterprise | vectorizer | admin
-        resources.cpp             the fractalsql:// read-only resources
-        prompts.cpp               the eleven starter-kit prompts
-        transport_stdio.cpp      default transport (newline-delimited JSON-RPC)
-        transport_http.cpp        optional HTTP transport (Bearer token + probes)
-        schema_lock.cpp           lock creation and startup verification
-        vectors.cpp               vector-argument normalization
-        rows.h                    row ceiling and truncation annotation
-      vendor/json.hpp             nlohmann::json, vendored
+      src/main/java/.../mcp/      the server
+        Main.java                 command-line flags, configuration from the environment, lock checks
+        Server.java               JSON-RPC dispatch, cancellation, shutdown
+        Db.java, Http1.java       per-session connections to Druid, version guard
+        Tools.java, Handlers.java the tool table and what each tool does
+        Catalog.java              the fractalsql:// read-only resources and the prompts
+        Stdio.java                default transport (newline-delimited JSON-RPC)
+        HttpTransport.java        optional HTTP transport (Bearer token + probes), with Tokens.java and Pem.java
+        Vectors.java, Json.java   vector arguments and the JSON reader and writer
+      src/main/resources/         tools.json, prompts.json, resources.json: names, descriptions and parameters
+      src/test/java/              the vector-format check and the fuzzer
       tests/druid_mcp_offline.py  protocol checks that need no cluster
       tests/druid_mcp_e2e.py      every tool family against a live Druid
       tests/mcp_conformance.py    protocol eras, authentication, framing, switches and the catalog's shape
+      tests/mcp_https_server.py   serving HTTPS: key forms, a certificate chain, pairs that are refused
 
-The server talks to Druid over HTTP, so the binary has no database client
-dependency beyond OpenSSL: install or copy it and point it at Druid.
+To add or change a tool, edit its entry in `tools.json` and its behaviour in `Handlers.java` (the server refuses to start
+when the two do not match), then regenerate the locks and the manifest.
 
-`RUN.txt`, next to this file, is the short version: where the binary is, the settings it needs, and how to start it
+The server talks to Druid over HTTP and needs only a Java 17 or newer runtime: install or copy the one file and point it
+at Druid.
+
+`RUN.txt`, next to this file, is the short version: where the server is, the settings it needs, and how to start it
 over stdio, HTTP or HTTPS.
 
 ## Build and run
 
 ```bash
-# Linux/macOS: g++ or clang >= 11, OpenSSL dev headers, make
+# Linux/macOS: a JDK 17 or newer, and make
 make -C mcp                                   # -> mcp/fractalsql-druid-mcp
 ```
 
@@ -82,6 +83,11 @@ second auth layer**. The boundary is how you deploy:
 
 - Give the server a Druid user whose permissions cover only the datasources the
   MCP client should see. Druid's authorizer enforces it.
+- The same user needs `STATE READ` on the resource `fractalsql` to use the
+  extension, and `CONFIG WRITE` on it only if the client should change the
+  ledger, indexes, vectorizers, monitor or session settings. Leave that out for
+  a server that should only read. The permissions are described in
+  [Security on a cluster with authentication](../docs/druid-integration.md#26-security-on-a-cluster-with-authentication).
 - Need per-tenant isolation? Run one MCP server instance per tenant, each with
   its own Druid identity.
 - Run admin/config tools (`fractal_config_set`,

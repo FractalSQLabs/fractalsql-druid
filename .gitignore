@@ -18,30 +18,26 @@ test/__pycache__/
 coverage_html/
 coverage_html_mcp/
 
-!include/**/*.a
-!include/**/*.so
-!include/**/*.dylib
-
 dist/
 
 # Maven build output for the Druid extension module
 druid-extension/target/
 
-# mcp build output (the POSIX Makefile links in place on Linux and macOS)
+# the MCP server's build output
+mcp/build/
 mcp/fractalsql-druid-mcp
+# what a by-hand build of the deprecated C++ server leaves behind
+mcp/deprecated-cpp/**/*.d
+mcp/deprecated-cpp/fractalsql-druid-mcp
+mcp/.mcp-build-mode
 
-# the daemon, the JVM sidecar and the CLI (make -C service)
+# the daemon and the CLI (make -C service)
 service/build/
 
 # gate test logs
 /gate*.log
 
-# make/gcc auto-generated dependency files (mcp build)
-mcp/*.d
-mcp/src/*.d
-mcp/src/adapters/*.d
-
-# The licensed enterprise library and its signature: dropped into include/<platform>/ by the person who has them, never committed
+# The licensed enterprise library and its signature: dropped into include/common/ by the person who has them, never committed
 include/*/libfractalsql-enterprise-*
 
 # stale-looking run artifacts
@@ -81,8 +77,6 @@ packaging/rpm/SRPMS/
 .DS_Store
 Thumbs.db
 
-# MCP build-mode stamp (build_test.sh: which sanitizer/coverage mode the binary carries)
-mcp/.mcp-build-mode
 
 # build_test.sh scratch files
 fractalsql_bt_*
@@ -95,9 +89,7 @@ tests/fuzz/corpus_extract_population/????????????????????????????????????????
 fuzz_mcp_*.trace.txt
 fuzz_mcp_*.selftest.txt
 
-# Built JNI payloads staged for packaging into the extension JAR. These
-# are build output, not source: they are rebuilt by build_test.sh (gate 11) and by
-# the Docker build.
+# Build output left by the former native bridge; never source.
 druid-extension/src/main/native-resources/
 
 # The extension JAR staged into the Docker build context by build_test.sh

@@ -5,41 +5,46 @@
 # Builds the FractalSQL for Apache Druid release bundle from what is already built:
 #
 #   druid-extension/target/fractalsql-druid-<version>.jar    (mvn package)
-#   service/build/jvm/{fractalsqld.jar,libfsqld_jni.so}     (make -C service jvm)
-#   service/build/fsqlctl                                    (make -C service all)
-#   mcp/fractalsql-druid-mcp                                 (make -C mcp)
+#   service/build/jvm/fractalsqld.jar                        (make -C service jvm)
+#   mcp/fractalsql-druid-mcp                                 (make -C mcp: one file, Java)
+#   include/common/*.jar                                     the engine and the reasoning provider in Java (vendored)
+#
+# Everything in a bundle is Java and scripts, so one package serves every CPU: there is no per-architecture build.
 #
 # Output (dist/packages/). The file names carry no version, so that
 # .../releases/latest/download/<name> always points at the newest release; the version is inside.
-#   fractalsql-druid-linux-<arch>.tar.gz      arch is amd64 or arm64
-#   fractalsql-druid-<arch>.deb               (Linux, with dpkg-deb or ar)
-#   fractalsql-druid-<arch>.rpm               (Linux, when rpmbuild is available)
-#   fractalsql-druid-macos-<arch>.zip         (macOS)
+#   fractalsql-druid-linux.tar.gz             (Linux)
+#   fractalsql-druid.deb                      (Linux, with dpkg-deb or ar; Architecture: all)
+#   fractalsql-druid.rpm                      (Linux, when rpmbuild is available; noarch)
+#   fractalsql-druid-macos.zip                (macOS)
 # Every package puts the MCP server's two lock files beside its executable, which is where the server looks.
 #
-# usage: scripts/package.sh [--version X] [--arch amd64|arm64]
+# usage: scripts/package.sh [--version X]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 
 VERSION="$(sed -n 's#.*<version>\(.*\)</version>.*#\1#p' druid-extension/pom.xml | head -1)"
 case "$(uname -s)" in Linux) OSNAME=linux;; Darwin) OSNAME=darwin;; *) echo "unsupported system $(uname -s)" >&2; exit 2;; esac
-case "$(uname -m)" in x86_64) ARCH=amd64;; aarch64|arm64) ARCH=arm64;; *) echo "unsupported machine $(uname -m)" >&2; exit 2;; esac
 while [ $# -gt 0 ]; do
-  case "$1" in --version) VERSION="$2"; shift;; --arch) ARCH="$2"; shift;; *) echo "unknown option $1" >&2; exit 2;; esac
+  case "$1" in --version) VERSION="$2"; shift;; *) echo "unknown option $1" >&2; exit 2;; esac
   shift
 done
-# The directory name the vendored core drop and the native payloads use for this platform.
-case "$OSNAME-$ARCH" in
-  linux-amd64) PLAT=linux-x86_64;; linux-arm64) PLAT=linux-aarch64;;
-  darwin-amd64) PLAT=darwin-x86_64;; darwin-arm64) PLAT=darwin-arm64;;
-  *) echo "unsupported platform $OSNAME-$ARCH" >&2; exit 2;;
-esac
 
 JAR="druid-extension/target/fractalsql-druid-$VERSION.jar"
-for f in "$JAR" service/build/jvm/fractalsqld.jar service/build/jvm/libfsqld_jni.so service/build/fsqlctl \
-         mcp/fractalsql-druid-mcp "include/$PLAT/fractalsql-reasoning-http.so" "include/$PLAT/fractalsql-reasoning-http.so.sig"; do
+for f in "$JAR" service/build/jvm/fractalsqld.jar mcp/fractalsql-druid-mcp; do
   [ -f "$f" ] || { echo "missing $f: build it first (make -C service, make -C mcp, mvn -f druid-extension/pom.xml package)" >&2; exit 1; }
+done
+
+# The jars are the same bytes on every platform. They are checked against the checksums vendored with them. The daemon will not
+# load a reasoning provider without its signature.
+JARS="libfractalsql-community-sovereign-java.jar fractalsql-reasoning-http.jar fractalsql-reasoning-http.jar.sig"
+for j in $JARS; do
+  [ -f "include/common/$j" ] || { echo "missing include/common/$j" >&2; exit 1; }
+  want="$(awk -v n="$j" '$2 == n { print $1 }' include/common/.artifacts.sha256)"
+  if command -v sha256sum >/dev/null 2>&1; then got="$(sha256sum "include/common/$j" | cut -d' ' -f1)"
+  else got="$(shasum -a 256 "include/common/$j" | cut -d' ' -f1)"; fi
+  [ -n "$want" ] && [ "$want" = "$got" ] || { echo "include/common/$j does not match include/common/.artifacts.sha256" >&2; exit 1; }
 done
 
 OUT="$ROOT/dist/packages"; STAGE="$(mktemp -d)"; NAME="fractalsql-druid-$VERSION"
@@ -47,19 +52,21 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$OUT" "$STAGE/$NAME"/{extensions/fractalsql-druid,fractalsqld,bin,mcp,docs,conf}
 
 install -m 0644 "$JAR" "$STAGE/$NAME/extensions/fractalsql-druid/fractalsql-druid.jar"
-install -m 0644 service/build/jvm/fractalsqld.jar service/build/jvm/libfsqld_jni.so "$STAGE/$NAME/fractalsqld/"
-install -m 0644 "include/$PLAT/fractalsql-reasoning-http.so" "include/$PLAT/fractalsql-reasoning-http.so.sig" "$STAGE/$NAME/fractalsqld/"
+install -m 0644 service/build/jvm/fractalsqld.jar "$STAGE/$NAME/fractalsqld/"
+for j in $JARS; do
+  install -m 0644 "include/common/$j" "$STAGE/$NAME/fractalsqld/"
+done
 # The enterprise library is licensed and never vendored here. It goes into a bundle only when it was dropped beside the community
-# core, and only with its signature: the daemon will not load an unsigned library.
-ENT="include/$PLAT/libfractalsql-enterprise-sovereign-c.so"
-if [ -f "$ENT" ]; then
-  [ -f "$ENT.sig" ] || { echo "$ENT has no .sig beside it" >&2; exit 1; }
+# engine, and only with its signature: the daemon will not load an unsigned library.
+ENTJAR="include/common/libfractalsql-enterprise-sovereign-java.jar"
+if [ -f "$ENTJAR" ]; then
+  [ -f "$ENTJAR.sig" ] || { echo "$ENTJAR has no .sig beside it" >&2; exit 1; }
   mkdir -p "$STAGE/$NAME/fractalsqld/enterprise"
-  install -m 0644 "$ENT" "$ENT.sig" "$STAGE/$NAME/fractalsqld/enterprise/"
+  install -m 0644 "$ENTJAR" "$ENTJAR.sig" "$STAGE/$NAME/fractalsqld/enterprise/"
 fi
 install -m 0755 packaging/common/fractalsqld.sh "$STAGE/$NAME/bin/fractalsqld"
 install -m 0755 scripts/install.sh "$STAGE/$NAME/install.sh"
-install -m 0755 service/build/fsqlctl "$STAGE/$NAME/bin/fsqlctl"
+install -m 0755 packaging/common/fsqlctl.sh "$STAGE/$NAME/bin/fsqlctl"
 install -m 0755 mcp/fractalsql-druid-mcp "$STAGE/$NAME/bin/fractalsql-druid-mcp"
 install -m 0755 scripts/ledger-collect.sh "$STAGE/$NAME/bin/fractalsql-ledger-collect"
 install -m 0755 scripts/ledger-check.py "$STAGE/$NAME/bin/fractalsql-ledger-check"
@@ -72,12 +79,12 @@ install -m 0644 LICENSE README.md THIRD-PARTY-NOTICES.md "$STAGE/$NAME/"
 
 if [ "$OSNAME" = darwin ]; then
   command -v zip >/dev/null 2>&1 || { echo "zip is required to build the macOS archive" >&2; exit 1; }
-  rm -f "$OUT/fractalsql-druid-macos-$ARCH.zip"
-  ( cd "$STAGE" && zip -qr "$OUT/fractalsql-druid-macos-$ARCH.zip" "$NAME" )
-  echo "wrote $OUT/fractalsql-druid-macos-$ARCH.zip"
+  rm -f "$OUT/fractalsql-druid-macos.zip"
+  ( cd "$STAGE" && zip -qr "$OUT/fractalsql-druid-macos.zip" "$NAME" )
+  echo "wrote $OUT/fractalsql-druid-macos.zip"
 else
-  tar -C "$STAGE" -czf "$OUT/fractalsql-druid-linux-$ARCH.tar.gz" "$NAME"
-  echo "wrote $OUT/fractalsql-druid-linux-$ARCH.tar.gz"
+  tar -C "$STAGE" -czf "$OUT/fractalsql-druid-linux.tar.gz" "$NAME"
+  echo "wrote $OUT/fractalsql-druid-linux.tar.gz"
 fi
 
 # A .deb is an ar archive of debian-binary, control.tar.gz and data.tar.gz. dpkg-deb is used when it is there; the release builds
@@ -113,12 +120,12 @@ if [ "$OSNAME" = linux ] && { command -v dpkg-deb >/dev/null 2>&1 || command -v 
   # md5sums and Installed-Size are what dpkg and apt tooling expect to find in a package
   ( cd "$D" && find . -type f -not -path './DEBIAN/*' -printf '%P\0' | sort -z | xargs -0 md5sum > DEBIAN/md5sums )
   ISIZE="$(du -sk --exclude=DEBIAN "$D" | cut -f1)"
-  sed "s/@VERSION@/$VERSION/; s/@ARCH@/$ARCH/; /^Architecture:/a Installed-Size: $ISIZE" packaging/debian/control > "$D/DEBIAN/control"
+  sed "s/@VERSION@/$VERSION/; /^Architecture:/a Installed-Size: $ISIZE" packaging/debian/control > "$D/DEBIAN/control"
   install -m 0755 packaging/debian/postinst "$D/DEBIAN/postinst"
   install -m 0755 packaging/debian/prerm "$D/DEBIAN/prerm"
   echo "/etc/fractalsql/fractalsqld.conf" > "$D/DEBIAN/conffiles"
-  build_deb "$D" "$OUT/fractalsql-druid-${ARCH}.deb"
-  echo "wrote $OUT/fractalsql-druid-${ARCH}.deb"
+  build_deb "$D" "$OUT/fractalsql-druid.deb"
+  echo "wrote $OUT/fractalsql-druid.deb"
 fi
 
 # The RPM is built from the same staged bundle: packaging/rpm/fractalsql-druid.spec unpacks it from SOURCES/stage.
@@ -127,6 +134,6 @@ if [ "$OSNAME" = linux ] && command -v rpmbuild >/dev/null 2>&1; then
   mkdir -p "$R"/SOURCES "$R"/SPECS "$R"/BUILD "$R"/RPMS "$R"/SRPMS "$R"/BUILDROOT
   cp -R "$STAGE/$NAME" "$R/SOURCES/stage"
   rpmbuild -bb --define "_topdir $R" --define "pkg_version $VERSION" packaging/rpm/fractalsql-druid.spec >/dev/null
-  for f in "$R"/RPMS/*/*.rpm; do cp "$f" "$OUT/fractalsql-druid-${ARCH}.rpm"; echo "wrote $OUT/fractalsql-druid-${ARCH}.rpm"; done
+  for f in "$R"/RPMS/*/*.rpm; do cp "$f" "$OUT/fractalsql-druid.rpm"; echo "wrote $OUT/fractalsql-druid.rpm"; done
   rm -rf "$R"
 fi

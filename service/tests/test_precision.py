@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Daniel Gardiner d/b/a FractalSQLabs
 """service/tests/test_precision.py -- the precision contract of this host's SQL-visible
-distances (gate 45).
+distances.
 
 The precision contract (precision plan R2/R3/R5/R7/R8):
 
@@ -10,9 +10,8 @@ The precision contract (precision plan R2/R3/R5/R7/R8):
     fixed sequential order, with no fused multiply-add and no vectorised
     reduction, and is returned as a double (no rounding to float32 on the way
     out);
-  * there is ONE cosine implementation in this repo
-    (service/adapter/src/fsql_precision.h), so every SQL-visible cosine agrees
-    to the last bit;
+  * every SQL-visible cosine uses that arithmetic, so they agree to the last
+    bit;
   * the canonical vector text round-trips bit-identically for float32;
   * ties break on the row id.
 

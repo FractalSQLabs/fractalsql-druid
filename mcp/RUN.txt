@@ -33,8 +33,10 @@ Check it
   fractalsql-druid-mcp --list-tools
 
 What it needs
-  Linux    OpenSSL's runtime library (libssl.so.3), which the package depends on.
-  macOS    Homebrew's openssl@3 (brew install openssl@3). The files are unsigned: clear quarantine once
+  A Java 17 or newer runtime (the java command on the PATH of whatever starts the server). The packages depend on one.
+  FSQL_MCP_HEAP sets the heap ceiling (default 1g); FSQL_MCP_JAVA_OPTS adds options to the Java runtime.
+  On macOS the files are unsigned: clear quarantine once
                xattr -d com.apple.quarantine bin/fractalsql-druid-mcp
+  SSL_CERT_FILE names a PEM file of the certificates to trust for an https Druid; without it the Java runtime's own are used.
 
 All settings are in README.md next to this file, and in docs/mcp-plugin.md.

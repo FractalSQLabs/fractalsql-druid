@@ -34,6 +34,9 @@ public class FractalSqlVectorizer {
 
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
     private static final int DEFAULT_BATCH = 100;
+
+    /** The most rows one pass embeds for one vectorizer, whatever it is asked for. */
+    private static final int MAX_BATCH = 10_000;
     private static final long DEFAULT_WINDOW_SECS = 3600;
 
     /** One registered vectorizer. */
@@ -53,6 +56,8 @@ public class FractalSqlVectorizer {
         long windowAttempts;
         long done;
         final Set<String> written = new HashSet<>();
+        /** Rows a pass has embedded and not yet written: another pass leaves them alone. */
+        final Set<String> inFlight = new HashSet<>();
         long failed;
         String lastError;
         long lastFailureMs;
@@ -68,6 +73,18 @@ public class FractalSqlVectorizer {
             this.embeddingsTable = embeddingsTable;
             this.maxEmbedsPerWindow = maxEmbedsPerWindow;
             this.rateWindowSecs = rateWindowSecs;
+        }
+    }
+
+    /** One embedded row waiting for its write. */
+    private static final class Claim {
+        final Entry entry;
+        final String id;
+
+        Claim(Entry entry, String id)
+        {
+            this.entry = entry;
+            this.id = id;
         }
     }
 
@@ -221,19 +238,25 @@ public class FractalSqlVectorizer {
     }
 
     /** The ids that already have an embedding. A companion datasource that does not exist yet holds none. */
-    private Set<String> embeddedIds(Entry entry)
+    private Set<String> embeddedIds(Entry entry) throws Exception
     {
         final Set<String> out = new HashSet<>();
         try {
-            for (Map<String, Object> row : service.query(
-                    "SELECT \"id\" FROM \"" + entry.embeddingsTable + "\"")) {
+            service.forEachRow("SELECT \"id\" FROM \"" + entry.embeddingsTable + "\"", row -> {
                 out.add(idKey(row.get("id")));
-            }
+                return FractalSqlReads.Take.KEEP;
+            });
         } catch (Exception e) {
-            // The companion datasource has not been written yet.
+            // The companion datasource has not been written yet. Anything else must not pass for that: rows taken to
+            // be missing would be embedded, and paid for, again.
+            if (!out.isEmpty() || String.valueOf(e.getMessage()).contains("read.max_bytes")) {
+                throw e;
+            }
         }
-        // Rows this node has written may not be ingested yet; they still count as done.
+        // Rows this node has written may not be ingested yet; they still count as done. Once the datasource holds
+        // them there is nothing left to remember.
         synchronized (this) {
+            entry.written.removeAll(out);
             out.addAll(entry.written);
         }
         return out;
@@ -256,12 +279,14 @@ public class FractalSqlVectorizer {
     {
         final Entry entry = require(id);
         final Set<String> have = embeddedIds(entry);
-        long pending = 0;
-        for (Map<String, Object> row : service.textRows(entry.sourceTable, entry.sourceColumn, entry.idColumn)) {
+        final long[] counted = new long[1];
+        service.forEachTextRow(entry.sourceTable, entry.sourceColumn, entry.idColumn, row -> {
             if (row.get("text") != null && !have.contains(idKey(row.get("id")))) {
-                pending++;
+                counted[0]++;
             }
-        }
+            return FractalSqlReads.Take.SKIP;
+        });
+        final long pending = counted[0];
         final Map<String, Object> out = describe(entry);
         synchronized (this) {
             out.put("done", have.size());
@@ -301,9 +326,10 @@ public class FractalSqlVectorizer {
      */
     public Map<String, Object> processQueue(int batchSize) throws Exception
     {
-        final int batch = batchSize <= 0 ? DEFAULT_BATCH : batchSize;
+        final int batch = batchSize <= 0 ? DEFAULT_BATCH : Math.min(batchSize, MAX_BATCH);
         final List<Map<String, Object>> rows = new ArrayList<>();
         final Map<String, List<Map<String, Object>>> byTarget = new LinkedHashMap<>();
+        final Map<String, List<Claim>> claims = new LinkedHashMap<>();
         int embedded = 0;
         int failed = 0;
         int throttled = 0;
@@ -325,74 +351,108 @@ public class FractalSqlVectorizer {
                 }
             }
         }
-        for (Entry entry : entries) {
-            if (entry.paused) {
-                continue;
-            }
-            final Set<String> have = embeddedIds(entry);
-            int taken = 0;
-            for (Map<String, Object> row : service.textRows(entry.sourceTable, entry.sourceColumn, entry.idColumn)) {
-                if (taken >= batch) {
-                    break;
-                }
-                final Object text = row.get("text");
-                if (text == null || text.toString().isEmpty() || have.contains(idKey(row.get("id")))) {
+        try {
+            for (Entry entry : entries) {
+                if (entry.paused) {
                     continue;
                 }
-                boolean allowed;
-                synchronized (this) {
-                    allowed = admit(entry, System.currentTimeMillis());
-                }
-                if (!allowed) {
-                    throttled++;
-                    break;
-                }
-                taken++;
-                final String vector = reasoning.embed(text.toString());
-                if (vector == null) {
-                    synchronized (this) {
-                        entry.failed++;
-                        entry.lastError = "the embedding call failed";
-                        entry.lastFailureMs = System.currentTimeMillis();
+                final Set<String> have = embeddedIds(entry);
+                // The batch is gathered first: the provider is slow, and a query must not stay open while it works.
+                final List<Map<String, Object>> waiting = new ArrayList<>();
+                service.forEachTextRow(entry.sourceTable, entry.sourceColumn, entry.idColumn, row -> {
+                    final Object text = row.get("text");
+                    if (text == null || text.toString().isEmpty() || have.contains(idKey(row.get("id")))) {
+                        return FractalSqlReads.Take.SKIP;
                     }
-                    failed++;
-                    continue;
+                    waiting.add(row);
+                    // Stopping keeps nothing more, so the last row wanted is added before the reading ends.
+                    return waiting.size() < batch ? FractalSqlReads.Take.KEEP : FractalSqlReads.Take.STOP;
+                });
+                for (Map<String, Object> row : waiting) {
+                    final Object text = row.get("text");
+                    boolean allowed;
+                    synchronized (this) {
+                        allowed = admit(entry, System.currentTimeMillis());
+                    }
+                    if (!allowed) {
+                        throttled++;
+                        break;
+                    }
+                    final String vector = reasoning.embed(text.toString());
+                    if (vector == null) {
+                        synchronized (this) {
+                            entry.failed++;
+                            entry.lastError = "the embedding call failed";
+                            entry.lastFailureMs = System.currentTimeMillis();
+                        }
+                        failed++;
+                        continue;
+                    }
+                    final String key = idKey(row.get("id"));
+                    synchronized (this) {
+                        if (!entry.inFlight.add(key)) {
+                            continue;
+                        }
+                    }
+                    final Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("vectorizer_id", entry.id);
+                    out.put("id", row.get("id"));
+                    out.put("embedding", vector);
+                    rows.add(out);
+                    final String target = entry.embeddingsTable + "\u0000" + entry.embeddingColumn;
+                    byTarget.computeIfAbsent(target, k -> new ArrayList<>()).add(out);
+                    claims.computeIfAbsent(target, k -> new ArrayList<>()).add(new Claim(entry, key));
+                    embedded++;
                 }
+            }
+            final Map<String, Object> doc = new LinkedHashMap<>();
+            doc.put("embedded", embedded);
+            doc.put("failed", failed);
+            doc.put("throttled", throttled);
+            doc.put("rows", rows);
+            final List<String> written = new ArrayList<>();
+            for (Map.Entry<String, List<Map<String, Object>>> group : byTarget.entrySet()) {
+                final String[] key = group.getKey().split("\u0000");
+                final List<String> documents = new ArrayList<>();
+                for (Map<String, Object> row : group.getValue()) {
+                    documents.add(jsonDocument(row));
+                }
+                final String sql = "INSERT INTO \"" + key[0] + "\" SELECT CURRENT_TIMESTAMP AS \"__time\", "
+                        + "CAST(FRACTAL_JSON_VALUE(t.j, '$.id') AS BIGINT) AS \"id\", "
+                        + "FRACTAL_JSON_TEXT(t.j, '$.embedding') AS \"" + key[1] + "\" FROM UNNEST(ARRAY["
+                        + String.join(", ", documents) + "]) AS t(j) PARTITIONED BY ALL";
+                try {
+                    service.submitWrite(sql, null);
+                } catch (Exception e) {
+                    synchronized (this) {
+                        for (Claim claim : claims.get(group.getKey())) {
+                            claim.entry.failed++;
+                            claim.entry.lastError = "the write to " + key[0] + " failed: " + e.getMessage();
+                            claim.entry.lastFailureMs = System.currentTimeMillis();
+                        }
+                    }
+                    throw e;
+                }
+                // A row is done only once its write has succeeded; until then a later pass must pick it up again.
                 synchronized (this) {
-                    entry.done++;
-                    entry.written.add(idKey(row.get("id")));
+                    for (Claim claim : claims.get(group.getKey())) {
+                        claim.entry.done++;
+                        claim.entry.written.add(claim.id);
+                    }
                 }
-                final Map<String, Object> out = new LinkedHashMap<>();
-                out.put("vectorizer_id", entry.id);
-                out.put("id", row.get("id"));
-                out.put("embedding", vector);
-                rows.add(out);
-                byTarget.computeIfAbsent(entry.embeddingsTable + "\u0000" + entry.embeddingColumn,
-                        k -> new ArrayList<>()).add(out);
-                embedded++;
+                written.add(key[0]);
+            }
+            doc.put("written", written);
+            return doc;
+        } finally {
+            synchronized (this) {
+                for (List<Claim> group : claims.values()) {
+                    for (Claim claim : group) {
+                        claim.entry.inFlight.remove(claim.id);
+                    }
+                }
             }
         }
-        final Map<String, Object> doc = new LinkedHashMap<>();
-        doc.put("embedded", embedded);
-        doc.put("failed", failed);
-        doc.put("throttled", throttled);
-        doc.put("rows", rows);
-        final List<String> written = new ArrayList<>();
-        for (Map.Entry<String, List<Map<String, Object>>> group : byTarget.entrySet()) {
-            final String[] key = group.getKey().split("\u0000");
-            final List<String> documents = new ArrayList<>();
-            for (Map<String, Object> row : group.getValue()) {
-                documents.add(jsonDocument(row));
-            }
-            final String sql = "INSERT INTO \"" + key[0] + "\" SELECT CURRENT_TIMESTAMP AS \"__time\", "
-                    + "CAST(FRACTAL_JSON_VALUE(t.j, '$.id') AS BIGINT) AS \"id\", "
-                    + "FRACTAL_JSON_TEXT(t.j, '$.embedding') AS \"" + key[1] + "\" FROM UNNEST(ARRAY["
-                    + String.join(", ", documents) + "]) AS t(j) PARTITIONED BY ALL";
-            service.submitWrite(sql, null);
-            written.add(key[0]);
-        }
-        doc.put("written", written);
-        return doc;
     }
 
     /**

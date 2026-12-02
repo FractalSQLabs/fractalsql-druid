@@ -8,7 +8,8 @@ set -euxo pipefail
 
 test -f /usr/lib/fractalsql-druid/extensions/fractalsql-druid/fractalsql-druid.jar
 test -f /usr/lib/fractalsql-druid/fractalsqld/fractalsqld.jar
-test -f /usr/lib/fractalsql-druid/fractalsqld/libfsqld_jni.so
+test -f /usr/lib/fractalsql-druid/fractalsqld/libfractalsql-community-sovereign-java.jar
+test -f /usr/lib/fractalsql-druid/fractalsqld/fractalsql-reasoning-http.jar
 test -x /usr/bin/fractalsqld && test -x /usr/bin/fsqlctl
 test -x /usr/bin/fractalsql-ledger-collect && test -x /usr/bin/fractalsql-ledger-check
 
@@ -16,8 +17,8 @@ test -x /usr/bin/fractalsql-ledger-collect && test -x /usr/bin/fractalsql-ledger
 PKGV="$(dpkg-query -W -f='${Version}' fractalsql-druid 2>/dev/null || rpm -q --qf '%{VERSION}' fractalsql-druid)"
 test -n "$PKGV"
 
-# the reasoning plugin ships with its detached signature (64 raw bytes); the daemon refuses an unsigned plugin
-test "$(wc -c < /usr/lib/fractalsql-druid/fractalsqld/fractalsql-reasoning-http.so.sig)" -eq 64
+# the reasoning provider ships with its detached signature (64 raw bytes); the daemon refuses an unsigned one
+test "$(wc -c < /usr/lib/fractalsql-druid/fractalsqld/fractalsql-reasoning-http.jar.sig)" -eq 64
 
 # the MCP server: it lists its tools and, with its lock files beside it, starts
 test "$(fractalsql-druid-mcp --version)" = "$PKGV"

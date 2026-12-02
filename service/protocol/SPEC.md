@@ -5,10 +5,9 @@
 # FSQ wire protocol, version 2
 
 This document specifies the wire protocol between a database-side client and
-a FractalSQL daemon. It does not depend on any database product. The header
-definitions are in `fsq_protocol.h`, the control opcode registry is in
-`opcodes.def`, and the callable-function registry is in `functions.def`. All
-three are normative. This document describes them.
+a FractalSQL daemon. It does not depend on any database product. This
+document and the callable-function registry in `functions.def` are
+normative.
 
 Licence: MIT (see `REUSE.toml`).
 
@@ -83,7 +82,7 @@ Status codes:
 ## 4. Opcodes and functions
 
 Opcodes are 16-bit values naming a control operation, and an opcode is never
-reused. The registry is `opcodes.def`:
+reused:
 
 | Opcode   | Name         | Use                                                |
 |---------:|--------------|-----------------------------------------------------|
@@ -177,7 +176,7 @@ that disconnects without deinitializing does not leak them.
 - The mark is one-shot. It has two effects:
   - An in-flight call running in-repo adapter code unwinds at its next
     element/row boundary and reports `BUSY` ("cancelled"). Code inside the
-    vendored core archive is not interruptible this way.
+    engine is not interruptible this way.
   - The handle's next `UDF_CALL` after the mark is set fails with `BUSY`
     even if no call was running when `CANCEL` arrived. The mark then
     clears, so the call after that runs normally.
@@ -219,7 +218,7 @@ that disconnects without deinitializing does not leak them.
 **Retry classes (`functions.def`, third field)**
 
 - `r` (pure): re-executing the call is always safe. A client retries it
-  across reconnects, up to 3 attempts.
+  across reconnects, up to 2 attempts.
 - `s` (stateful): re-execution could double a side effect. A client
   resends it *once* with the same idempotency token.
 - `e` (expensive): deterministic but costly (external provider calls). No
@@ -237,7 +236,9 @@ that disconnects without deinitializing does not leak them.
   reconnect -- the daemon replays the stored response instead of running
   the call again. Tokens are unbounded; clients must never reuse a token
   for a different logical call.
-- Cached entries are keyed by token alone, have per-aggregate and
+- A cached response is replayed only to the user (peer uid) that made the
+  call; the same token from another user runs the call as a new one.
+- Cached entries are keyed by token, have per-aggregate and
   per-entry size bounds, and are evicted FIFO once over budget; a very
   late resend of a cache-evicted token therefore re-executes. This is
   safe by the retry-class contract above: only `s`-class (and, on a
@@ -246,11 +247,16 @@ that disconnects without deinitializing does not leak them.
 
 ## 6. Limits and timeouts
 
-- Payload: at most 80 MiB per frame.
+- Payload: at most 80 MiB per frame. A daemon with too little memory to
+  serve a payload under that limit reads it, authenticates it and answers
+  `LIMIT` with a message naming both sizes; the connection stays open.
 - Function name: at most 63 bytes.
 - Arguments: at most 64 per call.
 - Error text: at most 512 bytes.
-- Idle connections close after `idle_timeout_secs` (default 300).
+- Idle connections close after `idle_timeout_secs` (default 300). Bytes
+  arriving or being taken count as activity. A large request that has not
+  finished arriving after 60 seconds may be closed when other requests are
+  waiting for the memory it holds.
 
 ## 7. Security
 
@@ -264,12 +270,10 @@ that disconnects without deinitializing does not leak them.
 
 ## 8. Conformance
 
-A conforming client needs only this document, `opcodes.def`, and
-`functions.def`. The shim is one client. `service/cli/fsqlctl.c` is a second,
-independent one: it is a control-plane CLI that includes no shim, daemon, or
-core header, and it talks to the daemon with no the database server involved; it
-exercises `PING`, `CANCEL`, and `RELOAD`.
-`service/tests/cli_test.sh` runs it against a live daemon.
+A conforming client needs only this document and `functions.def`.
+`service/cli/` holds one, `fsqlctl`: a control-plane CLI that shares no protocol
+code with the daemon and talks to it with no database server involved; it exercises
+`PING`, `CANCEL`, and `RELOAD`.
 
 ## 9. Combinations of protocol revisions
 

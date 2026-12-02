@@ -52,7 +52,7 @@ public class ServiceSweepTest {
     private static volatile String mode = "ok";
     private static final AtomicInteger queries = new AtomicInteger();
 
-    private static FractalSqlResource resource;
+    private static AllowedResource resource;
     private static FractalSqlAgents agents;
     private static FractalSqlEnterprise enterprise;
     private static FractalSqlSessions sessions;
@@ -180,7 +180,7 @@ public class ServiceSweepTest {
         sessions = new FractalSqlSessions();
         vectorizer = new FractalSqlVectorizer(service, bridge);
         index = new FractalSqlIndex(service, daemon);
-        resource = new FractalSqlResource(service, agents, bridge, vectorizer, index, enterprise, sessions);
+        resource = new AllowedResource(service, agents, bridge, vectorizer, index, enterprise, sessions);
     }
 
     @AfterAll

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Maven Central, mirrored.
+
+  Central rate-limits a runner that asks for a lot at once: a cold build pulls the whole Druid
+  dependency tree, and a build that is refused there fails with "429 Too Many Requests" until the
+  window closes, which can be longer than a job. The mirror carries the same artifacts and is not
+  throttled that way.
+
+  This is a fallback, not the default: the build asks Central first and comes here only when
+  Central refuses.
+-->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">
+  <mirrors>
+    <mirror>
+      <id>central-mirror</id>
+      <name>Maven Central, mirrored</name>
+      <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+      <mirrorOf>central</mirrorOf>
+    </mirror>
+  </mirrors>
+</settings>

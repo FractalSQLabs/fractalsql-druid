@@ -325,7 +325,7 @@ public class FractalSqlAgents {
         final String context = args.get("context") == null ? "{}" : args.get("context").toString();
 
         final double[] out = new double[FractalFn.OUT_SIZE];
-        final double sharpe = Native.callFn(
+        final double sharpe = Core.callFn(
                 8, mu, mu.length, cov, cov.length, null, 0,
                 cardinality, 0, 0, out);
         final String allocation = optimizeDocument(sharpe, cov, cardinality, out);
@@ -376,7 +376,7 @@ public class FractalSqlAgents {
                 if (v.length != task.length) {
                     continue;
                 }
-                final double d = Native.cosineDistance(v, task);
+                final double d = Core.cosineDistance(v, task);
                 if (d < best) {
                     best = d;
                     nearest = row[1];
@@ -436,7 +436,7 @@ public class FractalSqlAgents {
                 if (c.length != v.length) {
                     continue;
                 }
-                final double d = Native.cosineDistance(c, v);
+                final double d = Core.cosineDistance(c, v);
                 if (d < best) {
                     best = d;
                     nearest = capability[1];
@@ -491,8 +491,8 @@ public class FractalSqlAgents {
                     continue;
                 }
                 final double d = "l2".equals(metric)
-                        ? Native.callFn(20, v, v.length, state, state.length, null, 0, 0, 0, 0, null)
-                        : Native.callFn(22, v, v.length, state, state.length, null, 0, 0, 0, 0, null);
+                        ? Core.callFn(20, v, v.length, state, state.length, null, 0, 0, 0, 0, null)
+                        : Core.callFn(22, v, v.length, state, state.length, null, 0, 0, 0, 0, null);
                 if (d < nearest) {
                     nearest = d;
                 }
@@ -558,7 +558,7 @@ public class FractalSqlAgents {
                 if (v.length != query.length) {
                     continue;
                 }
-                scored.add(new Object[]{Native.cosineDistance(v, query), row[1]});
+                scored.add(new Object[]{Core.cosineDistance(v, query), row[1]});
             }
             scored.sort((a, b) -> Double.compare((Double) a[0], (Double) b[0]));
         }
@@ -620,7 +620,7 @@ public class FractalSqlAgents {
                 if (row[1] != null && id != null && row[1].equals(id)) {
                     final double[] v = (double[]) row[0];
                     if (v.length == query.length) {
-                        score = 1.0 - Native.cosineDistance(v, query);
+                        score = 1.0 - Core.cosineDistance(v, query);
                     }
                     break;
                 }
@@ -660,8 +660,7 @@ public class FractalSqlAgents {
             throw new IllegalArgumentException(
                     "fractalsql: no history rows in " + historyTable);
         }
-        final List<Object[]> proposed = service.corpusRows(
-                table, stateColumn, idColumn == null ? null : idColumn, null);
+        final List<Object[]> proposed = service.corpusRows(table, stateColumn, idColumn, null, labelColumn);
 
         final List<Map<String, Object>> rows = new ArrayList<>();
         for (Object[] row : proposed) {
@@ -674,8 +673,8 @@ public class FractalSqlAgents {
                     continue;
                 }
                 final double d = "l2".equalsIgnoreCase(metric)
-                        ? Native.callFn(20, v, v.length, state, state.length, null, 0, 0, 0, 0, null)
-                        : Native.cosineDistance(v, state);
+                        ? Core.callFn(20, v, v.length, state, state.length, null, 0, 0, 0, 0, null)
+                        : Core.cosineDistance(v, state);
                 if (d < nearest) {
                     nearest = d;
                     nearestId = known[1];
@@ -686,7 +685,7 @@ public class FractalSqlAgents {
                 out.put("id", row[1]);
             }
             if (labelColumn != null) {
-                out.put("label", row[1]);
+                out.put("label", row[2]);
             }
             out.put("intercepted", nearest < threshold);
             out.put("metric", metric);
@@ -821,8 +820,7 @@ public class FractalSqlAgents {
         if (fingerprints.length < 2) {
             return new int[]{0, fingerprints.length, 0};
         }
-        NativeLoader.load();
-        final String verdict = Native.cycleDetect(fingerprints, bits, threshold);
+        final String verdict = Core.cycleDetect(fingerprints, bits, threshold);
         if (verdict == null) {
             return new int[]{0, 1, 0};
         }
@@ -942,6 +940,8 @@ public class FractalSqlAgents {
     {
         final String question = required(args, "question");
         final int retries = integer(args, "max_retries", 2);
+        final boolean autoExecute = FractalSqlAgents2.flag(args, "auto_execute");
+        final boolean strict = service.admitExecution("fractal_agent_data_analyst", autoExecute);
 
         // The schema goes to the model WITH the question. Naming the
         // tables is not enough: a model that is not told what the
@@ -969,6 +969,14 @@ public class FractalSqlAgents {
                 failure = "the answer did not contain a SQL statement";
                 continue;
             }
+            String refused = reasoning.statementRefusal(candidate);
+            if (refused == null && strict) {
+                refused = FractalSqlStatementCheck.modelRefusal(candidate);
+            }
+            if (refused != null) {
+                failure = "your statement was: " + candidate + "\nIt was refused: " + refused;
+                continue;
+            }
             try {
                 service.query("EXPLAIN PLAN FOR " + candidate);
                 sql = candidate;
@@ -985,16 +993,29 @@ public class FractalSqlAgents {
                     "fractalsql: fractal_agent_data_analyst: no valid statement after "
                             + (retries + 1) + " attempts: " + failure);
         }
-        final List<Map<String, Object>> rows = service.query(sql);
-
         final Map<String, Object> doc = new LinkedHashMap<>();
         doc.put("question", question);
         doc.put("generated_sql", sql);
         doc.put("execution_status", "success");
+        // Running a generated statement is the caller's explicit choice: without it there are no rows and
+        // nothing to analyze.
+        if (!autoExecute) {
+            doc.put("result_rows", null);
+            doc.put("analysis", null);
+            return doc;
+        }
+        final java.util.concurrent.atomic.AtomicBoolean truncated = new java.util.concurrent.atomic.AtomicBoolean();
+        final List<Map<String, Object>> rows = service.generatedRows(sql, truncated);
         doc.put("result_rows", rows);
+        if (truncated.get()) {
+            doc.put("result_truncated", true);
+        }
+        final Map<String, Object> context = new LinkedHashMap<>();
+        context.put("sql", sql);
+        context.put("rows", rows);
         doc.put("analysis", reasoning.reason(
                 "Summarize this query result for the question: " + question,
-                "{\"sql\":" + sql + ",\"rows\":" + service.mapper().writeValueAsString(rows) + "}"));
+                service.mapper().writeValueAsString(context)));
         return doc;
     }
 
@@ -1080,6 +1101,9 @@ public class FractalSqlAgents {
     private static final java.util.regex.Pattern META_FILTER = java.util.regex.Pattern.compile(
             "\\s*(?:\"((?:[^\"]|\"\")+)\"|([A-Za-z_][A-Za-z0-9_]*))\\s*=\\s*'((?:[^']|'')*)'\\s*");
 
+    /* The pattern recurses once for each character of a value, so what it is given is bounded. */
+    private static final int MAX_FILTER = 2048;
+
     /**
      * The metadata filter. It is accepted only as
      * {@code column = 'literal'}, the column bare or in double quotes (the one form the agents document), and rebuilt from its parts; anything else, such as a
@@ -1088,7 +1112,7 @@ public class FractalSqlAgents {
     static String structuredFilter(String raw)
     {
         final java.util.regex.Matcher m = META_FILTER.matcher(raw);
-        if (!m.matches()) {
+        if (raw.length() > MAX_FILTER || !m.matches()) {
             throw new IllegalArgumentException(
                     "meta_filter must be of the form column = 'value' (a single equality test)");
         }
@@ -1345,13 +1369,13 @@ public class FractalSqlAgents {
      */
     private double[][] profile(String table, String column, String entityColumn) throws Exception
     {
-        final String entity = entityColumn.replace("\"", "\"\"");
-        final String sql = "SELECT \"" + entity + "\", AVG(\"v\") AS \"mean_v\", "
+        final String entity = quoteIdent(entityColumn);
+        final String sql = "SELECT " + entity + ", AVG(\"v\") AS \"mean_v\", "
                 + "AVG(\"v\" * \"v\") - AVG(\"v\") * AVG(\"v\") AS \"var_v\", "
                 + "ARRAY_TO_STRING(ARRAY_AGG(CAST(\"v\" AS VARCHAR), 8192), ',') AS \"series\" "
-                + "FROM (SELECT \"" + entity + "\", CAST(\"" + column + "\" AS DOUBLE) AS \"v\" "
-                + "FROM \"" + table + "\") s "
-                + "GROUP BY \"" + entity + "\"";
+                + "FROM (SELECT " + entity + ", CAST(" + quoteIdent(column) + " AS DOUBLE) AS \"v\" "
+                + "FROM " + quoteIdent(table) + ") s "
+                + "GROUP BY " + entity;
         final List<Map<String, Object>> rows = service.query(sql);
         final List<double[]> out = new ArrayList<>();
         for (Map<String, Object> row : rows) {
@@ -1370,26 +1394,23 @@ public class FractalSqlAgents {
     /** The core's DFA exponent for a series. */
     private static double dfa(double[] series)
     {
-        NativeLoader.load();
         final double[] out = new double[FractalFn.OUT_SIZE];
-        return Native.callFn(1, series, series.length, null, 0, null, 0, 0, 0, 0, out);
+        return Core.callFn(1, series, series.length, null, 0, null, 0, 0, 0, 0, out);
     }
 
     /** The core's regime-change drift for a series. */
     private static double drift(double[] series, int window)
     {
-        NativeLoader.load();
         final double[] out = new double[FractalFn.OUT_SIZE];
-        return Native.callFn(2, series, series.length, null, 0, null, 0,
+        return Core.callFn(2, series, series.length, null, 0, null, 0,
                 window, 0, 0, out);
     }
 
     /** The core's state fingerprint, as a bit vector. */
     private static double[] fingerprint(double[] state, int bits)
     {
-        NativeLoader.load();
         final double[] out = new double[FractalFn.OUT_SIZE];
-        final double[] packed = Native.callVec(10, state, state.length, null, 0, null, 0,
+        final double[] packed = Core.callVec(10, state, state.length, null, 0, null, 0,
                 bits, 0, 0);
         return packed == null ? new double[0] : packed;
     }

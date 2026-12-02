@@ -6,14 +6,13 @@
 usage: ledger_crash.py DAEMON CONF KEYFILE ENTLIB ITERATIONS [SEED]
 
 The ledger's recovery is already tested against ledgers that are
-damaged (service/tests/ledger_damage.py, gate 30). This is the other
+damaged (service/tests/ledger_damage.py). This is the other
 half: the damage a crash does on its own. The daemon is killed with
 SIGKILL while it is appending to the chain, then started again on the
 same ledger, and the chain is checked.
 
-What the contract is, from the ledger's own code (the comments above
-ledger_write_entry, the head-file comment block, and the torn-tail
-repair in fractalsql_enterprise.c):
+The contract, as the ledger's own code states it (LedgerFile.java: the
+append, the head file and the repair of a torn tail):
 
   * an acknowledged write is durable: the record is written and synced
     before the call answers, so the chain must hold at least as many
@@ -28,7 +27,7 @@ repair in fractalsql_enterprise.c):
 
 Each iteration prints one line: the acknowledged count, the rows the
 verify reported, the verdict, and the reason when there is one. The
-stand-in enterprise library (service/tests/mock_enterprise.c) is used,
+stand-in enterprise library (service/tests/enterprise-standin) will do,
 so the test runs without the licensed one.
 """
 import json

@@ -25,14 +25,14 @@ At its core, the Cognition tier provides the `fractal_reason(query, context)` pr
 To activate the Cognition tier, you need a reasoning plugin and a configured endpoint.
 
 ### 1. The Reasoning Plugin
-The reasoning plugin (`fractalsql-reasoning-http.so`; note the `.so` suffix on macOS too) is installed alongside the extension. Installing the file does not activate the feature; you must set the plugin path as `reasoning_plugin` in `fractalsqld.conf`.
+The reasoning plugin (`fractalsql-reasoning-http.jar`, with its signature `fractalsql-reasoning-http.jar.sig`) is installed alongside `fractalsqld`. Installing the file does not activate the feature; you must set the plugin path as `reasoning_plugin` in `fractalsqld.conf`.
 
-It sits beside `fractalsqld`, the daemon that hosts the provider client, on Linux and macOS alike.
+It sits beside `fractalsqld`, the daemon that hosts the provider client: the same file on Linux and macOS.
 
 ### 2. Technical Requirements
-- **Extension Version**: `fractalsql-druid` 2.0.0+ (`SELECT fractal_version();`).
+- **Extension Version**: `fractalsql-druid` 2.1.0+ (`SELECT fractal_version();`).
 - **Plugin Version**: `fractalsql-reasoning-http` v1.2.1+ (required for Response Modes and System Tags).
-- **Host Dependencies**: `libcurl` 7.75.0+ on the host that runs `fractalsqld` (required for AWS SigV4 auth).
+- **Host Dependencies**: none beyond the Java runtime that runs `fractalsqld`; AWS SigV4 signing is built in.
 - **Endpoint**: An LLM provider (Ollama, AWS Bedrock, Azure OpenAI, GCP Vertex, or any OpenAI-compatible API).
 
 > **Shortcut**: the Docker stack in `docker/docker-compose.yml` starts `fractalsqld`
@@ -52,7 +52,7 @@ Add the following to `fractalsqld.conf`:
 
 ```ini
 # Plugin path must be absolute (traversal-hygiene validated at load time)
-reasoning_plugin = /opt/fractalsql/fractalsql-reasoning-http.so
+reasoning_plugin = /opt/fractalsql/fractalsql-reasoning-http.jar
 ```
 The plugin attaches lazily upon the first reasoning call; changing `reasoning_plugin` and running `fsqlctl reload` makes the next call re-attach from the new path.
 
@@ -149,7 +149,7 @@ For users deploying Ollama locally, hardware affects "cold-load" latency.
 | **CPU** | AVX2 Support | Essential for acceptable CPU-side inference (Post-2016). |
 
 ### Handling Constrained Hardware
-Local models can take up to 300s to cold-load. To keep `curl` from aborting the request, raise the timeout and low-speed windows in the `fractalsqld` process environment, where the plugin runs:
+Local models can take up to 300s to cold-load. To keep the request from being cut off, raise the timeout and low-speed windows in the `fractalsqld` process environment, where the plugin runs:
 
 ```sh
 export FSQL_REASONING_HTTP_TIMEOUT_MS=330000
@@ -172,6 +172,9 @@ Every advanced knob at a glance -- details for each are in the sections below:
 | `think_num_ctx` | Ollama-native context-window cap |
 | `FSQL_REASONING_HTTP_AUTH_TYPE` | `bearer` (default) / `api-key` / `aws-sigv4` -- see [AWS Bedrock](#aws-bedrock) |
 | `FSQL_REASONING_HTTP_AWS_REGION` | AWS region for `aws-sigv4` |
+| `FSQL_REASONING_HTTP_TOKEN_FILE` | A file holding the credential, read again on every call, so it can be replaced without a restart. Used instead of the token setting. |
+| `FSQL_REASONING_HTTP_CA_BUNDLE` | A PEM file of further certificate authorities to trust, for an endpoint with a private one. Certificates are still checked. |
+| `FSQL_REASONING_HTTP_MAX_PROMPT_BYTES` | The largest request sent to the provider (default 8 MiB). A larger one fails. |
 | `FSQL_REASONING_HTTP_TIMEOUT_MS` | Total request timeout -- see [Handling Constrained Hardware](#handling-constrained-hardware) |
 | `FSQL_REASONING_HTTP_LOW_SPEED_SECS` | Slow-response abort window |
 | `FSQL_REASONING_HTTP_SYSTEM_PROMPT` | Replaces the baseline anti-injection system prompt -- see [Security & Governance](#-security--governance) |
@@ -267,6 +270,7 @@ The same setting is spelled by the convention of the host it lives in: a SQL set
 | Text-to-SQL attempts | `text_to_sql_max_attempts` (SQLite); DuckDB makes 3 | `fractalsql.text_to_sql_max_attempts` | `t2s_max_attempts` | — no text-to-SQL | `t2s_max_attempts` | — |
 | Text-to-SQL statements allowed | `text_to_sql_allowed_statements` | `fractalsql.text_to_sql_allowed_statements` | `t2s_allowed_statements` | — no text-to-SQL | `t2s_allowed_statements` | `FRACTALSQL_TEXT_TO_SQL_ALLOWED_STATEMENTS` (DuckDB) |
 | Text-to-SQL review pass | `text_to_sql_use_review` | `fractalsql.text_to_sql_use_review` | `t2s_use_review` | — no text-to-SQL | `t2s_use_review` | `FRACTALSQL_TEXT_TO_SQL_USE_REVIEW` (DuckDB) |
+| Running model-written queries (`off`, `on`, `strict`) | `auto_execute` (SQLite, DuckDB) | `fractalsql.auto_execute` | `auto_execute` | `auto-execute` (`off`, `on`) | `druid.fractalsql.auto_execute` | `FRACTALSQL_AUTO_EXECUTE` (DuckDB) |
 | Enterprise library | `enterprise_lib` | `fractalsql.enterprise_lib` | `enterprise_lib` | `enterprise_lib` | `enterprise_lib` | `FRACTALSQL_ENTERPRISE_LIB` |
 | Ledger file | — the ledger is a table (SQLite) or held in memory (DuckDB) | — the ledger is a table | `enterprise_ledger_path` | `enterprise_ledger_path` | `enterprise_ledger_path` | `FRACTALSQL_ENTERPRISE_LEDGER_PATH` |
 | Ledger authentication key (a secret) | `enterprise_ledger_key` (SQLite); — DuckDB holds the ledger in memory | `fractalsql.enterprise_ledger_key` | `enterprise_ledger_key` | `enterprise_ledger_key` | `enterprise_ledger_key` | `FRACTALSQL_ENTERPRISE_LEDGER_KEY` |
@@ -275,7 +279,7 @@ The same setting is spelled by the convention of the host it lives in: a SQL set
 | Ledger size cap | `ledger_max_rows` (SQLite, rows; 0 = unbounded) or `ledger_max_bytes` (DuckDB, bytes; 0 = unbounded) | `fractalsql.ledger_max_rows` (rows) | environment of `fractalsqld`: `FRACTALSQL_LEDGER_MAX_BYTES` (bytes, default 1 GiB; 0 = unbounded) | environment of `fractalsqld`: `FRACTALSQL_LEDGER_MAX_BYTES` | environment of `fractalsqld`: `FRACTALSQL_LEDGER_MAX_BYTES` | `FRACTALSQL_LEDGER_MAX_BYTES` |
 | Partial agent results | `agent_partial_reasoning_fail` (SQLite and DuckDB) | `fractalsql.agent_partial_reasoning_fail` | `fractal_agent_partial_fail(session, 'on')` | `agent-partial-reasoning-fail` | the request argument `partial` | — |
 | Agents search through an index (`off`, `on`, `auto`) | `agent_use_index` | `fractalsql.agent_use_index` | `agent_use_index` | `agent-use-index` (`no`, `yes`, `auto`) | `druid.fractalsql.agent_use_index` | `FRACTALSQL_AGENT_USE_INDEX` (DuckDB) |
-| Smallest table `auto` uses an index for (not used on MariaDB and Druid, where `auto` scans exactly until they calibrate an index) | `agent_index_min_rows` | `fractalsql.agent_index_min_rows` | `agent_index_min_rows` | `agent-index-min-rows` | `druid.fractalsql.agent_index_min_rows` | `FRACTALSQL_AGENT_INDEX_MIN_ROWS` (DuckDB) |
+| Smallest table `auto` uses an index for (not used on MariaDB, where `auto` scans exactly until it calibrates an index) | `agent_index_min_rows` | `fractalsql.agent_index_min_rows` | `agent_index_min_rows` | `agent-index-min-rows` | `druid.fractalsql.agent_index_min_rows` | `FRACTALSQL_AGENT_INDEX_MIN_ROWS` (DuckDB) |
 | Longest text cell an agent passes to the model | `agent_context_row_bytes` | `fractalsql.agent_context_row_bytes` | `agent_context_row_bytes` | — the total is capped at 1 MiB | `druid.fractalsql.agent_context_row_bytes` | `FRACTALSQL_AGENT_CONTEXT_ROW_BYTES` (DuckDB) |
 
 Values that name an on/off choice accept `on`, `off`, `1`, `0`, `true`, `false`, `yes` and `no` everywhere they are a setting. `fractal_config_keys()` (where the host has it) lists the keys the running build knows.
@@ -285,25 +289,25 @@ Values that name an on/off choice accept `on`, `off`, `1`, `0`, `true`, `false`,
 ## 🔒 Security & Governance
 
 ### The Sovereign Guardrail: Dedicated Roles
-Druid authorizes access to datasources through its authorizer (for example the basic-security extension's roles and permissions). Give the identity that reaches the `/fractalsql` endpoints only the datasources you want the LLM to be able to see, and expose the endpoints only to callers you trust with them. Config path keys must be absolute with no traversal
+The `/fractalsql` endpoints do not apply Druid's datasource permissions, so expose them only to callers you trust with everything the cluster holds, and read [Security on a cluster with authentication](druid-integration.md#26-security-on-a-cluster-with-authentication). Config path keys must be absolute with no traversal
 segments, enforced by strict validation when `fractalsqld` loads its configuration.
 
 Never expose more of the cluster to a reasoning call than the LLM needs. A restricted-datasource pattern works well: put the LLM-facing columns in a datasource of their own and point `/fractalsql/schema-context` at it, rather than at the base datasources.
 
 ### Row-Level Security (RLS)
-Enforce row-level visibility with Druid's row-level policies (or a tenant-scoped datasource), so the context subquery only returns rows the connecting user is permitted to see. This prevents "cross-tenant" data leakage to the LLM.
+The extension's own queries do not run as the connecting user, so do not rely on Druid's row-level policies to separate tenants here. Keep each tenant's data on a separate cluster, or keep callers away from the `/fractalsql` endpoints.
 
 ### Prompt Injection (OWASP LLM01)
-The plugin prepends a baseline anti-injection instruction to every system message as a best-effort mitigation. No system-prompt instruction can fully prevent prompt injection from untrusted context, since the model still can't reliably distinguish instructions from data. Treat it as raising the bar, not closing the door. The real defense is architectural: RLS and column-level grants restricting what the context subquery can see (above), and treating every LLM response as untrusted output, never executed as SQL (see the checklist below). To replace the baseline instruction, set `FSQL_REASONING_HTTP_SYSTEM_PROMPT`.
+The plugin prepends a baseline anti-injection instruction to every system message as a best-effort mitigation. No system-prompt instruction can fully prevent prompt injection from untrusted context, since the model still can't reliably distinguish instructions from data. Treat it as raising the bar, not closing the door. The real defense is architectural: restricting what a reasoning call can read (above), and treating every LLM response as untrusted output, never executed as SQL (see the checklist below). To replace the baseline instruction, set `FSQL_REASONING_HTTP_SYSTEM_PROMPT`.
 
 ---
 
 ## 📋 Production Checklist
 
-- [ ] **Plugin Path**: the `reasoning_plugin` config value is absolute, has no `..` segments, and is readable by the `fractalsqld` user.
+- [ ] **Plugin Path**: the `reasoning_plugin` config value is absolute, contains no `..`, and is readable by the `fractalsqld` user.
 - [ ] **Service Configuration**: `fractalsqld.conf` and `hmac.key` are not readable by other users (the conf contains `reasoning_token` in plain text), and `allowed_uids` lists only the users that run Druid.
-- [ ] **Access Model**: the identity that reaches `/fractalsql` is authorized only for the datasources the LLM may see.
-- [ ] **Isolation**: tenant-sensitive rows are only reachable through row-level policies or tenant-scoped datasources.
+- [ ] **Access Model**: only callers trusted with the whole cluster can reach `/fractalsql`.
+- [ ] **Isolation**: tenant-sensitive data is not on a cluster whose `/fractalsql` callers must not see it.
 - [ ] **Egress Review**: Cloud endpoints' DPA/BAA have been reviewed for the specific data classification.
 - [ ] **Environment**: `FSQL_REASONING_HTTP_AUTH_TYPE` is correctly exported to the `fractalsqld` process environment (not just the config file).
 - [ ] **Output Safety**: LLM responses are treated as untrusted display text and never executed as SQL.

@@ -20,11 +20,6 @@ On Druid the index's operations are service operations (they read a
 datasource and, for a build, write one), so the driver talks to the
 extension's /fractalsql/index endpoint and to /fractalsql/search/telemetry.
 
-The index needs a core that carries the IVF maths. When the vendored
-archive predates it, every index call reports "this build of
-fractalsql-core does not carry the IVF index (rebuild the core and
-refresh include/<platform>)" and this script says so and exits 0.
-
 Usage:
     python3 bench/index_head_to_head.py [--url http://localhost:8888]
         [--service http://localhost:8082] [--datasource bench_vectors]
@@ -42,7 +37,6 @@ import urllib.request
 
 import numpy as np
 
-NO_IVF = "does not carry the IVF index"
 
 
 def vtxt(v):
@@ -144,10 +138,6 @@ def main(argv=None):
                          {"action": "create", "table": args.datasource, "column": args.column,
                           "options": {"name": name, "vector_format": fmt, "seed": 7}})
         except RuntimeError as exc:
-            if NO_IVF in str(exc):
-                print("SKIP: this build of fractalsql-core does not carry the IVF index "
-                      "(rebuild the core and refresh include/<platform>)")
-                return 0
             print("SKIP: the index could not be built: {}".format(exc))
             return 0
         build_seconds = time.time() - t0

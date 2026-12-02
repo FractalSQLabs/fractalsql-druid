@@ -77,28 +77,29 @@ public class FractalFnTest {
     }
 
     @Test
-    public void registryMatchesTheNativeTable()
+    public void registryMatchesTheDispatcher()
     {
         assertTrue(
-                FractalFn.idsMatchTheNativeTable(),
-                "the registry and the native dispatcher disagree on the function ids");
+                FractalFn.idsMatchTheDispatcher(),
+                "the registry and the dispatcher disagree on the function ids");
     }
 
     @Test
-    public void everyNativeFunctionHasACaseInTheShim() throws Exception
+    public void everyDispatchedFunctionHasACase() throws Exception
     {
         // The dispatcher switches on the registry's ids. An id with no case
-        // reads the wrong core function -- or none at all -- and does so
-        // silently, so it is worth asserting against the source.
-        final java.nio.file.Path shim = java.nio.file.Paths.get("src", "main", "native", "fractalsql_jni.c");
-        final String source = new String(java.nio.file.Files.readAllBytes(shim), java.nio.charset.StandardCharsets.UTF_8);
+        // is refused at run time -- silently, as a NULL -- so it is worth
+        // asserting against the source.
+        final java.nio.file.Path core = java.nio.file.Paths.get(
+                "src", "main", "java", "com", "fractalsqlabs", "fractalsql", "druid", "Core.java");
+        final String source = new String(java.nio.file.Files.readAllBytes(core), java.nio.charset.StandardCharsets.UTF_8);
         final List<Integer> cases = new ArrayList<>();
         final java.util.regex.Matcher matcher =
-                java.util.regex.Pattern.compile("case (\\d+):").matcher(source);
+                java.util.regex.Pattern.compile("(?:case |fnId == )(\\d+)").matcher(source);
         while (matcher.find()) {
             cases.add(Integer.parseInt(matcher.group(1)));
         }
-        assertTrue(cases.size() > 20, "the shim looks like it has no dispatcher at all");
+        assertTrue(cases.size() > 20, "the dispatcher looks like it has no cases at all");
 
         final List<String> missing = new ArrayList<>();
         for (FractalFn.Spec spec : FractalFn.all()) {
@@ -106,7 +107,7 @@ public class FractalFnTest {
                 missing.add(spec.sqlName() + " (id " + spec.id() + ")");
             }
         }
-        assertTrue(missing.isEmpty(), "the JNI shim has no case for: " + String.join(", ", missing));
+        assertTrue(missing.isEmpty(), "the dispatcher has no case for: " + String.join(", ", missing));
     }
 
     @Test

@@ -130,7 +130,8 @@ FROM "afm_restrictions";
 -- @call agent/data_analyst {
 --      "question": "What is the total exposure to ESG-restricted assets across all portfolios: the sum of asset_value over every asset whose esg_restricted flag is 1? Use the table afm_assets, whose columns are asset_id (a number), portfolio_id (a number), asset_value (a number) and esg_restricted (a number, 1 when the asset is ESG-restricted).",
 --      "table_names": "[\"afm_assets\"]",
---      "max_retries": 4} AS afm_audit;
+--      "max_retries": 4,
+--                          "auto_execute": 1} AS afm_audit;
 
 SELECT "question", "generated_sql", "execution_status" FROM "afm_audit";
 

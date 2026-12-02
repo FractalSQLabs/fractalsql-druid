@@ -17,11 +17,14 @@ all ship in the repository at `demo/`.
 
 All forty-two kits are real, runnable scripts (plain SQL against a Druid
 datasource, CSV/JSON vector text). The
-first ten domain-vertical kits call the sixteen installable agents by name
-directly (Biotech/Genomics and Agentic Edge Swarm are
-raw-primitive showcases and run with no reasoning endpoint at all); the
+domain-vertical kits mostly call the installable agents by name; the quant, recommendation, sovereign-edge and
+cybersecurity kits use the functions directly (the agents in their rows are the packaged form of the same steps), and
+Biotech/Genomics and Agentic Edge Swarm are raw-primitive showcases that run with no reasoning endpoint; the
 first three agentic kits show the hand-composed blueprint first and then a call to
 the shipped agent doing the same composition in one line right after it.
+
+To run a kit on a cluster with authentication, see
+[the demo guide](../demo/README.md#on-a-cluster-with-authentication).
 
 ## Which kit should I run?
 
@@ -30,9 +33,9 @@ the shipped agent doing the same composition in one line right after it.
 | Portfolio construction / regime detection | `demo-vertical-quant-finance.sql` | `fractal_agent_regime_triage`, `fractal_agent_rebalance_sibling`, `fractal_optimize_portfolio`, `fractal_dimension_dfa`/`_drift`, `fractal_search_trajectory` | [regime_triage](api-agency.md#regime-triage-fractal_agent_regime_triage), [rebalance_sibling](api-agency.md#rebalance-sibling-fractal_agent_rebalance_sibling) |
 | Patient monitoring / clinical telemetry | `demo-vertical-medtech-clinical.sql` | `fractal_agent_patient_deterioration_triage`, `fractal_hybrid_clinical_search`, `fractal_search_trajectory`, vascular/cortical/nerve geometry | [patient_deterioration_triage](api-agency.md#patient-deterioration-triage-fractal_agent_patient_deterioration_triage) |
 | Recommendation / diverse search | `demo-vertical-recommendation-search.sql` | `fractal_agent_recommend_diverse`, `fractal_agent_feedback_audit`, `fractal_search_explore`, `fractal_search_telemetry`, `fractal_cross_modal_search` | [recommend_diverse](api-agency.md#recommend-diverse-fractal_agent_recommend_diverse), [feedback_audit](api-agency.md#feedback-audit-fractal_agent_feedback_audit) |
-| Edge / autonomous fleet allocation | `demo-vertical-sovereign-edge-ai.sql` | `fractal_agent_recommend_diverse`, `fractal_optimize_portfolio`, `fractal_dimension_boxcount`, Sniper (`fractal_sfs_converge`) and the per-row `fractal_search_distance` | [recommend_diverse](api-agency.md#recommend-diverse-fractal_agent_recommend_diverse) |
+| Edge / autonomous fleet allocation | `demo-vertical-sovereign-edge-ai.sql` | `fractal_agent_recommend_diverse`, `fractal_optimize_portfolio`, `fractal_dimension_boxcount`, Sniper (`fractal_sfs_converge_debug`) | [recommend_diverse](api-agency.md#recommend-diverse-fractal_agent_recommend_diverse) |
 | Maritime / aviation track anomaly | `demo-vertical-maritime-defense.sql` | `fractal_agent_track_anomaly`, `fractal_search_trajectory`, `fractal_dimension_dfa`, Scout | [track_anomaly](api-agency.md#track-anomaly-fractal_agent_track_anomaly) |
-| Fleet logistics / detour detection | `demo-vertical-fleet-logistics.sql` | `fractal_agent_detour_classify`, `fractal_agent_recommend_diverse`, `fractal_search_trajectory`, `fractal_dimension_boxcount` | [detour_classify](api-agency.md#detour-classify-fractal_agent_detour_classify), [recommend_diverse](api-agency.md#recommend-diverse-fractal_agent_recommend_diverse) |
+| Fleet logistics / detour detection | `demo-vertical-fleet-logistics.sql` | `fractal_agent_detour_classify`, `fractal_search_trajectory`, `fractal_dimension_boxcount` | [detour_classify](api-agency.md#detour-classify-fractal_agent_detour_classify) |
 | Smart cities / IoT sensor grids | `demo-vertical-smart-cities-iot.sql` | `fractal_agent_network_coverage_alert`, `fractal_dimension_dfa`/`_drift`/`_boxcount`, `fractal_morphological_complexity`, Scout | [network_coverage_alert](api-agency.md#network-coverage-alert-fractal_agent_network_coverage_alert) |
 | Cybersecurity / network behavior analytics | `demo-vertical-cybersecurity-threat-detection.sql` | `fractal_agent_track_anomaly`, `fractal_agent_recommend_diverse`, `fractal_search_trajectory`, `fractal_dimension_dfa`/`_drift`, `fractal_periodogram`, Scout | [track_anomaly](api-agency.md#track-anomaly-fractal_agent_track_anomaly) |
 | Structural biology / single-cell genomics | `demo-vertical-biotech-genomics.sql` | `fractal_tda_persistence_diagram`, `fractal_vector_lp_distance` (raw primitives, no agents) | [api-analytics.md](api-analytics.md#time-series-and-topology) |
@@ -116,7 +119,7 @@ the real differentiator over plain top-K or MMR. Productized form:
 
 ### Sovereign / Edge AI — `demo-vertical-sovereign-edge-ai.sql`
 FractalSQL's whole story fits this vertical natively: search and
-optimization run as pure C inside the Druid node, and reasoning goes through
+optimization run in pure Java inside the Druid node, and reasoning goes through
 `fractalsqld` beside it, so no external vector-DB service is needed. A 50-node edge fleet: Sniper for an ideal node profile,
 Scout for diverse fleet profiles, `fractal_dimension_boxcount` over a
 deployment grid, and `fractal_optimize_portfolio` repurposed as a general

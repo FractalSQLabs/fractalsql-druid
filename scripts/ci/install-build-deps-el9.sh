@@ -14,7 +14,7 @@ MAVEN_VERSION=3.9.9
 # The published SHA-512 of apache-maven-$MAVEN_VERSION-bin.tar.gz (https://archive.apache.org/dist/maven/maven-3/$MAVEN_VERSION/binaries/).
 MAVEN_SHA512=a555254d6b53d267965a3404ecb14e53c3827c09c3b94b5678835887ab404556bfaf78dcfe03ba76fa2508649dca8531c74bca4d5846513522404d48e8c4ac8b
 
-dnf install -y -q gcc gcc-c++ make openssl-devel java-21-openjdk-devel python3 unzip tar gzip which findutils binutils diffutils rpm-build
+dnf install -y -q gcc make java-21-openjdk-devel python3 unzip tar gzip which findutils binutils diffutils rpm-build
 
 # The distribution's Maven is older than the build needs, so a pinned release is installed and checked against its published hash.
 if ! command -v mvn >/dev/null 2>&1 || ! mvn -v 2>/dev/null | grep -q "Apache Maven 3\.9"; then

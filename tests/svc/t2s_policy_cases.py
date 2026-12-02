@@ -7,7 +7,7 @@ needed after them), "#" is not a comment, a string is single-quoted with a quote
 backslash is an ordinary character, and a double-quoted token is an identifier.
 
 The expected verdict of every case here comes from reading the rules in
-service/adapter/src/fractalsql_textsql.c, not from running the code and
+the daemon's SqlGate.java, not from running the code and
 copying its answer. The rules, in the order the checker applies them:
 
   1. A versioned comment (``/*! ... */``) or an optimizer-hint comment
@@ -192,6 +192,14 @@ CASES = [
     ("denied-block-comment-in-name", "denied", "SELECT fractal_audit_/**/log('x')", "reject", "reject", "changes state"),
     ("denied-nested-in-from", "denied", "SELECT * FROM t WHERE a IN (SELECT fractal_audit_log('x'))", "reject", "reject", "changes state"),
     ("denied-not-a-call", "denied", "SELECT fractal_audit_log FROM t", "allow", "allow", None),
+    ("denied-index-drop", "denied", "SELECT fractal_index_drop('x')", "reject", "reject", "changes state"),
+    ("denied-index-rebuild", "denied", "SELECT fractal_index_rebuild('x')", "reject", "reject", "changes state"),
+    ("denied-index-create", "denied", "SELECT fractal_index_create('t', 'c', '{}')", "reject", "reject", "changes state"),
+    ("denied-config-set", "denied", "SELECT fractal_config_set('model', 'x', 's')", "reject", "reject", "changes state"),
+    ("denied-config-reset", "denied", "SELECT fractal_config_reset('s')", "reject", "reject", "changes state"),
+    ("denied-unicode-escaped", "denied", 'SELECT U&"fractal\\005Flock_destructive"()', "reject", "reject", "unicode-escaped"),
+    ("denied-unicode-escaped-lower", "denied", 'SELECT u&"fractal\\005Faudit_log"(\'x\')', "reject", "reject", "unicode-escaped"),
+    ("unicode-escape-in-string", "denied", "SELECT 'U&\"x\"' FROM t", "allow", "allow", None),
 
     # ---- INTO OUTFILE / DUMPFILE -----------------------------------------
     ("outfile", "outfile", "SELECT 1 INTO OUTFILE '/tmp/x'", "reject", "reject", "OUTFILE"),

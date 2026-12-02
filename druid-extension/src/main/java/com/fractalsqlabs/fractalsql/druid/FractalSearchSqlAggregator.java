@@ -48,7 +48,7 @@ import java.util.List;
  * <p><b>Where the refinement happens.</b> The core's SFS optimizer
  * refines the query into a projection, and that refinement does not
  * depend on the corpus. So it is done ONCE, here, at plan time in the
- * broker -- one JNI call -- and the refined point is baked into the
+ * broker -- one engine call -- and the refined point is baked into the
  * aggregator factory that goes out to the data nodes. The data nodes
  * only ever do the cheap per-row scoring.
  */
@@ -230,7 +230,6 @@ public class FractalSearchSqlAggregator implements SqlAggregator {
      */
     double[] refine(double[] query)
     {
-        NativeLoader.load();
         // The node's shared context, not a throwaway one: the Diversify
         // monitor and the repulsive post-filter live on the context,
         // so a session that turned the monitor on must have its
@@ -239,9 +238,9 @@ public class FractalSearchSqlAggregator implements SqlAggregator {
         final String[] errOut = new String[1];
         // Under the context lock: the context is shared by every query thread on the node.
         final byte[] result = core.locked(ctx -> {
-            final byte[] r = Native.searchPtr(ctx, query, 1, query.length, query, query.length, 1, params);
+            final byte[] r = Core.searchPtr(ctx, query, 1, query.length, query, query.length, 1, params);
             if (r == null) {
-                errOut[0] = Native.lastError(ctx);
+                errOut[0] = Core.lastError(ctx);
             }
             return r;
         });

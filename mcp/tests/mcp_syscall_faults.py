@@ -5,8 +5,8 @@
 
 usage: mcp_syscall_faults.py PATH_TO_SERVER
 
-syscall_fault.c (an LD_PRELOAD shim, built here) makes every Nth recv, send, accept, poll, connect, socket or
-setsockopt fail with an errno (EINTR, EAGAIN, ECONNRESET, EPIPE, ...), return short (one byte) or report the peer
+syscall_fault.c (an LD_PRELOAD shim, built here) makes every Nth recv or read, send or write, accept, poll, connect,
+socket or setsockopt on a socket fail with an errno (EINTR, EAGAIN, ECONNRESET, EPIPE, ...), return short (one byte) or report the peer
 closed. The retry and error arms behind those calls are reached by nothing else: a test cannot make a healthy kernel
 return EINTR on demand.
 
@@ -16,10 +16,11 @@ Two ways to use the server are run under each fault:
 
 What must hold: the server is still running at the end and still answers a plain request once the fault is off;
 every answer it did give is well formed. Individual requests may fail (that is the point), so the test does not
-assert that any one of them succeeds.
+assert that any one of them succeeds. A fault setting that never fired is a failure: it would have tested nothing.
 """
 import json
 import os
+import re
 import select
 import shutil
 import socket
@@ -35,11 +36,12 @@ runs = 0
 
 SPECS = []
 for call, hows in (("recv", ("EINTR", "EAGAIN", "ECONNRESET", "short", "zero", "EIO")), ("send", ("EINTR", "EAGAIN", "EPIPE", "ECONNRESET", "short")),
-                   ("accept", ("EINTR", "ECONNABORTED", "EMFILE", "ENOMEM")), ("accept4", ("EINTR", "ECONNABORTED", "EMFILE")),
-                   ("poll", ("EINTR", "ENOMEM")), ("connect", ("ECONNRESET", "ETIMEDOUT", "EINTR")), ("socket", ("EMFILE", "ENOMEM")),
+                   ("accept", ("EINTR", "ECONNABORTED", "EMFILE", "ENOMEM")), ("poll", ("EINTR", "ENOMEM")), ("connect", ("ECONNRESET", "ETIMEDOUT", "EINTR")), ("socket", ("EMFILE", "ENOMEM")),
                    ("setsockopt", ("EBADF", "ENOMEM"))):
     for how in hows:
-        for every in (2, 5):
+        # The Java runtime retries an interrupted wait, and while connecting it waits and then checks with two poll calls:
+        # interrupting every second one can hit the check every time, so each connection then runs to its 10 s timeout.
+        for every in ((3, 5) if (call, how) == ("poll", "EINTR") else (2, 5)):
             SPECS.append("%s=%s/%d" % (call, how, every))
 SPECS += ["recv=short/1,send=short/1", "recv=EINTR/2,send=EINTR/2,poll=EINTR/3"]
 
@@ -111,13 +113,17 @@ def run_http(env_fault, shim, mock_url):
                   json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
                   json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fractal_version", "arguments": {}}}),
                   json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}), "{ bad json"]
+        session = []
         for i in range(6):
             runs += 1
             check("http under %s: healthz is well formed" % env_fault["FSQL_FAULT"], well_formed(http_get(port)))
             for b in bodies:
                 runs += 1
-                d = http_get(port, "/mcp", method="POST", body=b.encode(), headers=H)
+                d = http_get(port, "/mcp", method="POST", body=b.encode(), headers=H + session)
                 check("http under %s: a POST is well formed" % env_fault["FSQL_FAULT"], well_formed(d), d and d[:60])
+                m = re.search(rb"(?i)\r\nMcp-Session-Id: *([!-~]+)", d or b"")
+                if m:
+                    session = [("Mcp-Session-Id", m.group(1).decode())]
         alive = p.poll() is None
         check("http under %s: the server is still running" % env_fault["FSQL_FAULT"], alive)
         return alive
@@ -147,7 +153,7 @@ def run_druid(env_fault, shim, mock_url):
             p.stdin.flush()
         except (BrokenPipeError, OSError):
             return None
-        r, _, _ = select.select([p.stdout], [], [], 30)
+        r, _, _ = select.select([p.stdout], [], [], 45)
         if not r:
             return "timeout"
         line = p.stdout.readline()
@@ -191,9 +197,13 @@ def main():
     mock = subprocess.Popen([sys.executable, "-I", os.path.join(here, "mock_druid.py"), "0"], stdout=subprocess.PIPE, text=True)
     url = "http://127.0.0.1:%d" % int(mock.stdout.readline())
     try:
-        for spec in SPECS:
-            run_http({"FSQL_FAULT": spec}, shim, url)
-            run_druid({"FSQL_FAULT": spec}, shim, url)
+        for number, spec in enumerate(SPECS):
+            log = os.path.join(work, "fired-%d" % number)
+            run_http({"FSQL_FAULT": spec, "FSQL_FAULT_LOG": log}, shim, url)
+            run_druid({"FSQL_FAULT": spec, "FSQL_FAULT_LOG": log}, shim, url)
+            fired = set(open(log).read().split()) if os.path.exists(log) else set()
+            wanted = {part.split("=")[0] for part in spec.split(",")}
+            check("every fault of %s fired" % spec, wanted <= fired, "did not fire: %s" % ", ".join(sorted(wanted - fired)))
         # the server must be healthy again with no fault
         run_http({"FSQL_FAULT": "recv=EINTR/1000000"}, shim, url)
     finally:

@@ -62,12 +62,12 @@ public class AgentFilterAndCoreTest {
         for (int t = 0; t < 8; t++) {
             final Thread th = new Thread(() -> {
                 for (int i = 0; i < 200; i++) {
-                    core.locked(h -> {
+                    core.locked(c -> {
                         final int now = inside.incrementAndGet();
                         worst.accumulateAndGet(now, Math::max);
                         Thread.yield();
                         inside.decrementAndGet();
-                        return h;
+                        return c;
                     });
                 }
             });
@@ -82,7 +82,7 @@ public class AgentFilterAndCoreTest {
             }
         });
         assertEquals(1, worst.get(), "two threads were inside the core context at once");
-        assertTrue(core.handle() != 0);
+        assertTrue(core.context() != null);
     }
 
     @Test

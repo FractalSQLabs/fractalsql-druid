@@ -11,7 +11,8 @@ writes it) or an audit store (<store>/<host>/<time>/ snapshots). For every snaps
   * the files are exactly what was collected (SHA256SUMS);
   * the daemon reported both chains verified when it collected them (MANIFEST.json);
   * the chain file is well formed, with no partial record at its end;
-  * every record's hash is SHA256(prev || body || mac) and links to the previous record of its kind;
+  * every record's hash is SHA256(prev || body), with the MAC after the body when the record carries one,
+    and links to the previous record of its kind;
   * the head file's row count for each kind equals the rows in the chain, so a chain cut short at a
     record boundary is visible;
   * the CSV mirror, when present, says exactly what the chain says.
@@ -77,7 +78,7 @@ def check_links(recs):
         want_prev = last.get(r["kind"], ZERO)
         if r["prev"] != want_prev:
             problems.append("record %d (kind %d) does not link to the previous record of its kind" % (r["id"], r["kind"]))
-        calc = hashlib.sha256(r["prev"] + r["body"] + r["mac"]).digest()
+        calc = hashlib.sha256(r["prev"] + r["body"] + (r["mac"] if r["has_mac"] else b"")).digest()
         if calc != r["hash"]:
             problems.append("record %d (kind %d) has a hash that does not match its content" % (r["id"], r["kind"]))
         last[r["kind"]] = r["hash"]
@@ -104,7 +105,8 @@ def check_csv(path, recs):
         c = ln.split(",")
         try:
             same = (int(c[0]) == r["id"] and int(c[1]) == r["kind"] and base64.b64decode(c[2]) == r["body"]
-                    and c[3] == r["mac"].hex() and c[4] == r["prev"].hex() and c[5] == r["hash"].hex()
+                    and c[3] == (r["mac"].hex() if r["has_mac"] else "") and c[4] == r["prev"].hex()
+                    and c[5] == r["hash"].hex()
                     and int(c[6]) == r["sealed"] and int(c[7]) == r["updated"])
         except (ValueError, IndexError):
             same = False

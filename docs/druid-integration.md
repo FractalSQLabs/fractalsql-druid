@@ -14,22 +14,24 @@ which are service calls, and the Druid constraints behind those choices.
 | Piece | What it is | Where |
 | --- | --- | --- |
 | Extension JAR (Maven, Java 17 bytecode) | Registers the `fractal_*` functions and the extension's HTTP endpoints in Druid | `druid-extension/` |
-| JNI shim | Links the pure-C FractalSQL core into the Druid process, one payload per platform | `druid-extension/src/main/native/` |
-| `fractalsqld` | The daemon that holds the reasoning, embedding and ledger tiers and the session settings. Both a C and a JVM build exist; the JVM build is the one the packages and the container image ship. | `service/` |
-| MCP server | A C++ server that exposes 108 tools over Druid's SQL API and the extension's endpoints | `mcp/` |
+| FractalSQL core (Java) | The engine the extension calls, packed into the extension JAR | `include/common/` |
+| `fractalsqld` | The daemon that holds the reasoning, embedding and ledger tiers and the session settings. It is written in Java. | `service/` |
+| MCP server | A Java server that exposes 108 tools over Druid's SQL API and the extension's endpoints | `mcp/` |
 | Demo stack | ZooKeeper, coordinator (also the overlord), broker, historical, middle manager, router and `fractalsqld` in Docker | `docker/` |
 | Demo runner | Druid's client for the demo suite, since Druid has no command-line SQL client | `demo/run_demo.py` |
 
-The core in `include/` is linked, never edited and never rebuilt.
+The core in `include/` is shipped as delivered: never edited and never rebuilt.
 
 ### 1.1 The function surface
 
-The SQL surface is 68 functions, registered in `FractalFn.java`:
+The SQL surface is 78 functions, registered in `FractalFn.java`:
 
 | Tier | Functions | Count |
 | --- | --- | --- |
 | Analytics | `fractal_dimension_*`, `fractal_change_point_detect`, `fractal_periodogram`, `fractal_spectrogram_entropy`, `fractal_morphological_complexity`, the portfolio family, the TDA and morphology functions | see [api-analytics.md](api-analytics.md) |
 | Vector | `fractal_vector`, `fractal_vector_from_text`, `fractal_vector_to_json`, the distances, norms, quantizers and arithmetic | see [api-discovery.md](api-discovery.md) |
+| Discovery | `fractal_sfs_converge`, `fractal_sfs_converge_debug`, `fractal_search_explore`, `fractal_search`, `fractal_index_*`, `fractal_store_morphology`, `fractal_mine_topology_negatives` | see [api-discovery.md](api-discovery.md) |
+| Diversify and feedback | `fractal_diversify_*`, `fractal_feedback_report`, `fractal_isolate_background`, `fractal_explain_result`, `fractal_detect_collapse` | see [api-discovery.md](api-discovery.md) |
 | The node itself | `fractal_edition`, `fractal_version` | 2 |
 | Cognition | `fractal_reason`, `fractal_embed` | 2 |
 | JSON accessors | `fractal_json_value`, `fractal_json_text` | 2 |
@@ -71,9 +73,10 @@ extension's HTTP endpoints), and reaches users through the **MCP tools**.
 
 `service/protocol/functions.def` is the single source of truth for the
 callable surface. Each row carries a result kind (`STR`, `INT`, `REAL`) and a
-retry class (`r` pure, `s` stateful, `e` provider round trip). The retry
-class decides the surface: every `r` function is a candidate for SQL, and no
-`s` or `e` function is.
+retry class (`r` pure, `s` stateful, `e` provider round trip), which decides
+how a client may resend a call. Most functions are also SQL functions,
+including 13 stateful ones and `fractal_reason` and `fractal_embed`; a few
+are for the service's own use only.
 
 The extension's registry is checked against it by `FunctionRegistryTest`, which
 runs with the extension's unit tests. A few consequences:
@@ -126,6 +129,46 @@ The searches that read a table are service operations, for the same reason:
 | `POST /fractalsql/search/cross-modal` | A query that blends two vectors |
 | `POST /fractalsql/boxcount` | The box-counting dimension of a cloud of points |
 
+#### Memory and disk
+
+The extension's own searches, agents, index jobs and vectorizers read rows from
+Druid into the node that serves the request. Four settings bound that:
+
+| Runtime property | Default | What it bounds |
+| --- | --- | --- |
+| `druid.fractalsql.search.max_rows` | `1000000` | The rows one search reads. Past it the search is refused. |
+| `druid.fractalsql.read.max_bytes` | `auto` (an eighth of the heap) | The bytes of rows that all requests in progress hold at once, whatever reads them. A row counts its length in Druid's answer plus 128 bytes. |
+| `druid.fractalsql.index.max_spool_bytes` | `8589934592` (8 GiB) | The temporary disk one pass over a source takes, for an index build, refresh or health check. |
+| `druid.fractalsql.agent.max_result_rows` | `10000` | The rows an agent keeps from a statement the model wrote. The rest are left out and the answer has `"result_truncated": true`. |
+
+`0` removes a limit.
+
+- The byte limit is what protects the heap, since a long vector costs far more
+  than a short one. It counts the rows as Druid sends them; the working memory of
+  a search is a few times that, which is why the default is a fraction of the
+  heap. A request that passes it is refused: retry when the node is less busy,
+  read less, or give the broker more heap.
+- Search a datasource larger than these limits through an
+  [index](api-discovery.md): `POST /fractalsql/index` with `create` once, then
+  `search`. A build reads the source once into a temporary file (in the JVM's
+  `java.io.tmpdir`, readable only by the node's user, removed afterwards) and then
+  works 500 rows at a time, so the heap does not limit the size of what can be
+  indexed; the disk does. An indexed search still reads the source to find the
+  rows added since the build, holding only those, so refresh the index when many
+  have been added.
+- A vectorizer reads its source a row at a time and embeds at most 10,000 rows
+  per pass. It keeps the ids already embedded, which count toward
+  `read.max_bytes`.
+- Each node keeps the latest 10,000 feedback reports and the latest 10,000
+  results set aside.
+
+**How much work an exploration may do.** The `iterations`, `population_size` and
+`diffusion_factor` a caller passes to `/fractalsql/search/explore` are held to
+the operator's `druid.fractalsql.search.max_generation`, `.population_size` and
+`.maximum_diffusion` (30, 50 and 2 by default). A caller may ask for less. The
+SQL functions and agents that take their own counts are bounded by fixed limits
+instead.
+
 The box counter is a service call for a second reason: as a SQL expression it
 runs once per row of the group, so a few hundred points would be minutes of
 core time on a data node. Here it runs once per cloud.
@@ -133,8 +176,8 @@ core time on a data node. Here it runs once per cloud.
 ### 2.4 Configuration and sessions
 
 ```sql
-SELECT fractal_config_set('think.level', 'deep', 'my-session');
-SELECT fractal_config_get('think.level', 'my-session');
+SELECT fractal_config_set('think', 'high', 'my-session');
+SELECT fractal_config_get('think', 'my-session');
 SELECT fractal_config_list('my-session');
 SELECT fractal_config_reset('my-session');
 SELECT fractal_config_keys();
@@ -143,12 +186,12 @@ SELECT fractal_config_keys();
 - **The session id is an argument.** A Druid query has no connection to hang
   a session on, and the query context is per-request, so the caller names the
   session it is speaking for.
-- **The overlay lives in `fractalsqld`**, so one overlay serves the cluster.
+- **The overlay lives in `fractalsqld`**, so there is one overlay per daemon, shared by the Druid processes that use it.
 - **Only the tuning keys may be set.** The operator's settings (the provider
   URL, the reasoning plugin, the ledger key, the credentials) are refused,
   because the session id and the query context are both caller-supplied and a
   caller must not be able to re-point the model or read the secrets. A secret
-  reads back as `<redacted>`. The allow/deny split is in `FractalSqlConfig`.
+  reads back as `<redacted>`. The daemon decides which keys a session may set.
 
 ### 2.5 Where the daemon runs
 
@@ -183,7 +226,7 @@ With no daemon on a host, the Cognition functions there return `NULL` and everyt
 **State is per daemon.** The session overlay and the enterprise ledger live in the daemon. With a daemon
 per host, each host has its own overlay and its own ledger chain.
 
-**Ledgers.** A ledger is an append-only HMAC hash chain in a local file (`enterprise_ledger_path`). It is
+**Ledgers.** A ledger is an append-only SHA-256 hash chain (keyed with HMAC when `enterprise_ledger_key` is set) in a local file (`enterprise_ledger_path`). It is
 not merged across daemons: merging would break the property that makes it tamper-evident, and Druid's
 immutable segments cannot hold an append-only chain. So neither a coordinator nor a historical collects
 them. A single-host stack has one chain. A cluster with a daemon per host has one chain per host, and its
@@ -192,6 +235,226 @@ audit evidence is the set of them: verify each chain on its own host and copy it
 workflow is in [Enterprise Tier](enterprise.md#auditing-a-cluster-a-ledger-per-host).
 
 ---
+
+### 2.6 Security on a cluster with authentication
+
+On a cluster with Druid authorization, the extension asks Druid whether the
+caller may do what they ask. It uses two permissions, both on a resource named
+`fractalsql`:
+
+| Permission | Allows |
+| --- | --- |
+| `STATE` `READ` | Using the extension: searching, reasoning, embedding, agents, reading status. |
+| `CONFIG` `WRITE` | Changing what it holds: the ledger, the indexes, the vectorizers, the monitor, session settings. |
+
+A role that holds `STATE` and `CONFIG` on `.*`, such as the basic security
+administrator's, already has both. With basic security, a role for people who
+use the extension looks like this:
+
+```json
+[
+  {"resource": {"type": "STATE", "name": "fractalsql"}, "action": "READ"},
+  {"resource": {"type": "DATASOURCE", "name": "docs.*"}, "action": "READ"}
+]
+```
+
+**Endpoints.** Every `/fractalsql` endpoint needs `STATE READ` and answers `403`
+without it. These need `CONFIG WRITE` in its place:
+
+- `/ledger` with `flush`, `load`, `compact`, `reset_soft` or `reset_hard`
+- `/index` with `create`, `rebuild`, `refresh`, `ensure` or `drop`
+- `/vectorizer` with `create`, `drop`, `pause`, `resume` or `process_queue`
+- the `feedback_audit` agent
+
+**Your own datasource permissions apply.** The queries and writes the extension
+makes while it serves a request carry the caller's `Authorization` and `Cookie`
+headers, so Druid limits them to what the caller may read and write. Building
+an index needs write permission on the index's datasource and on
+`fractalsql_index_catalog`, and searching through one needs read permission on
+both and on the source datasource. The extension has no account of its own.
+Authentication schemes whose header can be used only once, such as Kerberos
+without a session cookie, cannot be passed on this way.
+
+**SQL functions are closed by default.** A query that has been turned into a
+native expression cannot be asked who sent it, and Druid checks a native query's
+datasources, not the functions it names. So a user with no roles at all can name
+any function in a native query. On a cluster with authorization these functions
+are therefore closed to queries, whoever sends them, until you decide otherwise:
+
+- the ledger functions that change it, `fractal_lock_destructive` and `fractal_audit_log`
+- `fractal_index_create`, `fractal_index_rebuild`, `fractal_index_drop` and `fractal_store_morphology`
+- the `fractal_diversify_*` functions that change the monitor, `fractal_feedback_report`, `fractal_isolate_background`
+- `fractal_config_set` and `fractal_config_reset`
+- `fractal_reason` and `fractal_embed`, which spend the model provider's budget
+
+Keep this default unless you have a reason not to. There are three ways to use a
+closed function, from the safest to the widest:
+
+| Way | Who can use the function | Works for |
+| --- | --- | --- |
+| [The `/fractalsql/call` endpoint](#calling-a-closed-function) | Users who hold the permission, checked on every request | Every closed function, once or once per row of a query |
+| [Signed calls](#signed-calls-guarded-functions-in-sql) in SQL | Users who hold the permission, and anyone who obtains a signed query before it expires | Reasoning, embedding and the state changes that can be repeated harmlessly or undone |
+| [Opening the functions to queries](#opening-the-functions-to-queries) | Every user who can send a query | Every closed function |
+
+Functions that only compute from their arguments or read status need no
+permission of their own. A function that reads a datasource through the
+extension, such as `fractal_search`, needs the caller's login to do it, which a
+query does not carry: on a cluster with authorization, use the endpoint that does
+the same (here `POST /fractalsql/index` with `search`).
+`fractal_mine_topology_negatives` is such a function and has no endpoint form.
+
+#### Calling a closed function
+
+`POST /fractalsql/call` checks your permission and runs the function
+(`fractal_reason` and `fractal_embed` need `STATE READ`, the rest
+`CONFIG WRITE`):
+
+```bash
+curl -u operator -H 'Content-Type: application/json' \
+  -d '{"function": "fractal_ledger_flush", "args": []}' \
+  http://broker:8082/fractalsql/call
+```
+
+To run a function once for each row of a table, send a `query` in place of
+`args`. Its columns are the arguments, in order:
+
+```bash
+curl -u operator -H 'Content-Type: application/json' \
+  -d '{"function": "fractal_feedback_report",
+       "query": "SELECT \"result_id\", \"verdict\", \"dwell_ms\" FROM \"reviews\""}' \
+  http://broker:8082/fractalsql/call
+```
+
+The query runs with your login, so it reads only what you may read. The answer
+is `{"calls": n, "results": [...]}`. At most 10,000 rows are accepted, and
+nothing is called if there are more or the columns do not match. If one call
+fails, the ones before it have already run, and the error says how many.
+
+The MCP server uses this endpoint by itself when a tool's function is closed,
+with the login it is configured with.
+
+#### Signed calls: guarded functions in SQL
+
+With a signing key set, a user who holds a function's permission can call it in
+ordinary SQL, including over the rows of a table, while everyone else stays shut
+out. It is off until you set the key.
+
+1. Druid refuses a statement that names a guarded function unless its user holds
+   the permission. This is Druid's own authorization of SQL functions.
+2. For a permitted user, the SQL planner adds a signature to each guarded call
+   in the native query it writes.
+3. Wherever the call runs (broker, historical or ingestion task), it runs only if
+   the signature is good. A native query without one stays closed.
+
+**Set it up.** Make a key of at least 32 bytes (`openssl rand -base64 48`) and
+give the same one to every Druid process, ingestion tasks included, for example
+in `common.runtime.properties`. Druid's environment config provider keeps the key
+out of the file:
+
+```properties
+druid.fractalsql.sql.signing_key={"type":"environment","variables":{"signing_key":"FSQL_SQL_SIGNING_KEY"}}
+```
+
+Here `FSQL_SQL_SIGNING_KEY` is an environment variable that must be set for every
+Druid process. A node whose provider gives no key does not start. The key may
+also be written out as the property's value.
+
+| Runtime property | Default | What it is |
+| --- | --- | --- |
+| `druid.fractalsql.sql.signing_key` | not set | The key, or a Druid config provider that gives it under the name `signing_key`. |
+| `druid.fractalsql.sql.signature_ttl_seconds` | `3600` | The longest a signed call stays good. At least 60. |
+| `druid.fractalsql.sql.sign_tasks` | `false` | Whether statements run as tasks, such as `INSERT` and `REPLACE`, are signed. |
+
+**What is signed.**
+
+- `fractal_reason` and `fractal_embed`.
+- `fractal_config_set`, `fractal_config_reset`, the `fractal_diversify_*`
+  functions, `fractal_feedback_report`, `fractal_isolate_background`,
+  `fractal_ledger_flush`, `fractal_ledger_load` and `fractal_audit_log`, but only
+  when **all** their arguments are constants in the statement.
+- Never: `fractal_ledger_compact`, `fractal_ledger_reset_soft`,
+  `fractal_ledger_reset_hard` and `fractal_lock_destructive`, which cannot be
+  undone, and `fractal_index_create`, `fractal_index_rebuild`,
+  `fractal_index_drop` and `fractal_store_morphology`, which write datasources
+  with the caller's login. Use the endpoint.
+
+**How long a signature lasts.** No longer than its work needs, rounded up to the
+next half minute. Clocks of the nodes may differ by another 30 seconds.
+
+| Statement | Lifetime |
+| --- | --- |
+| A query that changes state | 60 seconds, or the query's `timeout` if shorter |
+| Any other query | The query's `timeout` (Druid's default is 5 minutes), and never more than `signature_ttl_seconds` |
+| A statement run as a task | `signature_ttl_seconds`, if `sign_tasks` is on |
+
+An `EXPLAIN PLAN` is never signed, because it runs nothing.
+
+**What a signature covers.** The function, the expiry time, and every argument
+that is a constant in the statement: a literal, or an array of literals. An
+argument read from a column, or computed from one, is not covered, because its
+value is not known when the statement is planned.
+
+**What remains possible.** A signature is a bearer token: the node that runs the
+call cannot know who sent the query. Read this before turning it on.
+
+- Whoever obtains a signed query's native form can send it again until it
+  expires, whether or not they hold the permission. For a call with column
+  arguments they choose those values, so a copied `fractal_reason` or
+  `fractal_embed` call can spend the provider's budget on their own text. A copied
+  state change can only repeat what was signed.
+- The places that record native queries hold signatures: request and query logs.
+  Limit who reads them, and use TLS between clients and nodes.
+- With `sign_tasks` on, a task's payload, logs and reports hold its signatures,
+  and **a user who may only read the task's datasource can fetch its payload**.
+  Such a user can then use the call for the rest of `signature_ttl_seconds`.
+  Turn it on only where everyone who can read an ingested datasource may also use
+  those functions, and set the lifetime to your longest task, queueing included.
+- Taking a user's permission away stops new signatures. Calls already signed
+  stay good until they expire. To end them all at once, change the key.
+- A result that Druid cached for a signed query can answer an identical query
+  without the call running, so without another check.
+- A query or task that is still starting work after the expiry fails. For a long
+  query, set its `timeout` in the query context.
+- Anyone who has the key can sign any call. Handle it like an administrator's
+  password. There is one key at a time: while nodes are being restarted with a
+  new one, signed queries can fail where the old and new keys meet.
+- If you override `druid.server.hiddenProperties`, keep `key` in it. If you set
+  `druid.startup.logging.logProperties`, add `key` to
+  `druid.startup.logging.maskProperties` or use the environment provider.
+- Generated SQL that the text-to-SQL agents run carries the caller's login, so a
+  generated statement that calls `fractal_reason` or `fractal_embed` is signed
+  for a caller who may use them. Generated statements that change state are
+  refused.
+
+**Form.** The signature is a JSON Web Token in compact form (RFC 7515,
+RFC 7519) with HMAC-SHA-256, passed as one more argument of the native function.
+Exactly one header is accepted, so a token cannot choose how it is verified
+(RFC 8725). The claims are `aud` (`fractalsql:sql`), `exp`, `fn` (the native
+function name), `pos` (the positions of the covered arguments) and `dig` (a
+SHA-256 digest of them).
+
+#### Opening the functions to queries
+
+An operator who wants closed functions open in every query sets one or both of
+these on every node:
+
+| Runtime property | Default | What `true` opens |
+| --- | --- | --- |
+| `druid.fractalsql.sql.manage_functions` | `auto` | The functions that change state. |
+| `druid.fractalsql.sql.provider_functions` | `auto` | `fractal_reason` and `fractal_embed`. |
+
+`auto` opens them only on a cluster where every authorizer is `allowAll`; `false`
+closes them everywhere. When they are open on a cluster with authorization, a
+SQL statement that names one still needs the permission above, but **a native
+query does not**: every user who can send a query can then call them.
+
+### Settings a cluster usually needs
+
+| Runtime property | What it is |
+| --- | --- |
+| `druid.fractalsql.coordinator_url` | Where task status is read. The extension's writes are MSQ tasks, whose status the node that submitted them does not serve; without this a write on a cluster appears to hang. |
+| `druid.fractalsql.search.max_generation`, `.population_size`, `.maximum_diffusion`, `.walk`, `.bound_clipping` | The search budget of `fractal_search_distance`. The first three are also the most `/fractalsql/search/explore` may be asked for. |
+| `druid.fractalsql.search.max_rows`, `druid.fractalsql.read.max_bytes`, `druid.fractalsql.index.max_spool_bytes`, `druid.fractalsql.agent.max_result_rows` | How much the extension may read and hold. See [Memory and disk](#memory-and-disk). |
 
 ## 3. Druid constraints that shape the design
 
@@ -289,11 +552,11 @@ reasoning and ledger tiers run in the daemon, not in the broker.
 ### 3.5 The registry is the contract
 
 `FractalFn.java` fixes, for every function, its SQL name, the shape of its
-arguments, where each argument lands in the native call, and what it returns.
-The Calcite binding, the native-expression macro and the JNI dispatcher are
+arguments, where each argument lands in the engine call, and what it returns.
+The Calcite binding, the native-expression macro and the dispatcher are
 generated from it or checked against it, so the three cannot drift. The unit
-tests assert that the registry and the native table agree on the function
-ids: a mismatch there would read the wrong core function silently, which is
+tests assert that the registry and the dispatcher agree on the function
+ids: a mismatch there would call the wrong core function silently, which is
 the worst failure mode this design has.
 
 ---
@@ -316,11 +579,11 @@ the worst failure mode this design has.
   the daemon means each daemon keeps its own ledger (one per host in a multi-host cluster). The enterprise core, loaded
   at run time after its detached Ed25519 signature has been verified, owns
   the encoding and the truth/shadow semantics. See [enterprise.md](enterprise.md).
-- **The enterprise core's drop.** The licensed library is a per-platform
-  binary, supplied by whoever holds the licence and never vendored in the
-  repository. It must come from the same core commit as the community archive
-  (`include/VERSION`), and goes beside it in `include/<platform>/` for a build
-  that should carry it, or anywhere the daemon can read it (see
+- **The enterprise core's drop.** The licensed library is a signed jar, the
+  same on every platform, supplied by whoever holds the licence and never
+  vendored in the repository. It must be the same engine version as the
+  community jar (`include/common/JAVA_VERSION`), and goes beside it in
+  `include/common/` for a build that should carry it, or anywhere the daemon can read it (see
   [enterprise.md](enterprise.md#enabling-it)). A Community deployment needs none
   of it: the tier is dormant, and `fractal_ledger_verify` still answers.
 
@@ -341,9 +604,8 @@ the worst failure mode this design has.
   there is no array or struct type to return. They keep the JSON document (as
   `VARCHAR`); `JSON_VALUE` and `fractal_json_value` read the fields back.
 - **The core's input constraints apply unchanged.** For example,
-  `fractal_dimension_drift` needs a window of at least 24 samples and at
-  least twice that many samples in the series, even though the header in
-  `include/fractalsql_sql.h` says "window >= 16". A core error surfaces as
+  `fractal_dimension_drift` needs a window of at least 24 samples and a
+  series of at least the window plus 24. A core error surfaces as
   `NaN` in a numeric result and as `null` in a JSON document.
 - **Functions with no Druid shape.** `fractal_vector_from_float8_array` and
   `fractal_vector_to_float8_array` are not available: Druid has no float8-array
@@ -395,19 +657,10 @@ results, and exits non-zero unless the result holds.
 
 ## 7. Platforms
 
-Druid runs on Linux and macOS, on x86-64 and ARM64. The
-extension JAR carries a native payload for each of those four platforms and
-loads the one that matches the JVM:
-
-| Platform | Payload |
-| --- | --- |
-| Linux x86-64 | `linux-x86_64` |
-| Linux ARM64 | `linux-aarch64` |
-| macOS Intel | `darwin-x86_64` |
-| macOS Apple Silicon | `darwin-arm64` |
-
-The release workflow builds and tests each payload on its own platform and
-assembles them into one JAR. The cluster gates need Docker and run on Linux.
+Druid runs on Linux and macOS, on x86-64 and ARM64. The extension JAR and
+`fractalsqld` hold no native code: the same files run on all four. The
+daemon's CLI (`fsqlctl`) and the MCP server are built for each platform, and
+the release carries a bundle for each. The cluster tests need Docker and run on Linux.
 
 ---
 

@@ -2,8 +2,8 @@ Package: fractalsql-druid
 Version: @VERSION@
 Section: database
 Priority: optional
-Architecture: @ARCH@
-Depends: default-jre-headless (>= 2:1.17) | java17-runtime-headless | java21-runtime-headless | java25-runtime-headless, libcurl4, libssl3
+Architecture: all
+Depends: default-jre-headless (>= 2:1.17) | java17-runtime-headless | java21-runtime-headless | java25-runtime-headless
 Maintainer: FractalSQLabs <ops@fractalsqlabs.io>
 Homepage: https://github.com/FractalSQLabs/fractalsql-druid
 Description: FractalSQL for Apache Druid: the extension, fractalsqld and the MCP server

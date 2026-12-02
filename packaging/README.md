@@ -11,9 +11,9 @@ FractalSQL for Druid has three parts, and the packages carry all three:
   named in `druid.extensions.loadList`. Nothing registers it with the operating system.
 - **`fractalsqld`** (with its CLI, `fsqlctl`): the reasoning, embedding and enterprise service. It runs beside the
   Druid brokers and serves the extension over a Unix socket, so model calls, third-party code and licensed code
-  stay out of Druid's processes. It runs on a JVM and wraps the native adapter.
+  stay out of Druid's processes. It is written in Java and runs on the engine's Java build.
 - **`fractalsql-druid-mcp`**: a Model Context Protocol server for agents. It is a client of Druid's SQL endpoint
-  and of the extension's endpoints, and it needs nothing beyond OpenSSL.
+  and of the extension's endpoints. It is written in Java and needs nothing beyond the Java runtime.
 
 `scripts/package.sh` is the only builder. Artifacts are built and uploaded by a tag push (`v<X.Y.Z>`) through
 `.github/workflows/release.yml`.
@@ -21,14 +21,18 @@ FractalSQL for Druid has three parts, and the packages carry all three:
 ## Release assets
 
 The file names carry no version, so `.../releases/latest/download/<name>` always points at the newest release;
-the version is inside the package. `<arch>` is `amd64` or `arm64`.
+the version is inside the package. There is one file per platform, not per CPU: everything in a package is Java and
+scripts, so the same file runs on x86-64 and ARM64. (The names with `-amd64` or `-arm64` that earlier releases used are
+published alongside these for 2.1.0, as copies, and are dropped after that.)
 
 | Release asset | What it is |
 | --- | --- |
-| `fractalsql-druid-linux-<arch>.tar.gz` | The bundle for Linux. |
-| `fractalsql-druid-macos-<arch>.zip` | The bundle for macOS. |
-| `fractalsql-druid-<arch>.deb` | Debian and Ubuntu package: files in place, a `fractalsql` service account, a systemd unit and a generated signing key. |
-| `fractalsql-druid-<arch>.rpm` | The same for Red Hat style systems. |
+| `fractalsql-druid-linux.tar.gz` | The bundle for Linux. |
+| `fractalsql-druid-macos.zip` | The bundle for macOS. |
+| `fractalsql-druid.deb` | Debian and Ubuntu package (`Architecture: all`): files in place, a `fractalsql` service account, a systemd unit and a generated signing key. |
+| `fractalsql-druid.rpm` | The same for Red Hat style systems (`noarch`). |
+| `fractalsql-druid-extension.jar` | The Druid extension on its own: plain Java, the same file for every platform. |
+| `libfractalsql-community-sovereign-java.jar`, `fractalsql-reasoning-http.jar` | The engine and the reasoning provider in Java, also inside every bundle. |
 | `SHA256SUMS` | The SHA-256 of every asset above. `easy_install.sh` verifies what it downloads against it and refuses a file that is not listed. |
 | `easy_install.sh` | The installer, stamped with the release version. |
 
@@ -37,7 +41,7 @@ Inside a bundle (`fractalsql-druid-<version>/`):
 | Path | What it is |
 | --- | --- |
 | `extensions/fractalsql-druid/fractalsql-druid.jar` | The Druid extension. |
-| `fractalsqld/` | The service (`fractalsqld.jar` and its native library), and the optional reasoning plugin with its detached `.sig`. The plugin loads only with its `.sig` beside it. |
+| `fractalsqld/` | The service (`fractalsqld.jar`), the engine it runs on (`libfractalsql-community-sovereign-java.jar`), and the optional reasoning provider (`fractalsql-reasoning-http.jar`) with its detached `.sig`. The provider loads only with its `.sig` beside it. The engine carries no signature: every build checks it against `include/common/.artifacts.sha256`. |
 | `bin/` | `fractalsqld` (launcher), `fsqlctl`, `fractalsql-druid-mcp` and its two lock files, and the ledger tools `fractalsql-ledger-collect` and `fractalsql-ledger-check`. |
 | `mcp/` | The MCP server's manifest, `README.md` and `RUN.txt` (how to start it). |
 | `conf/` | `fractalsqld.conf.example` and the systemd unit. |
@@ -70,36 +74,34 @@ installs it; see `--help`.
 | On the host | Needs |
 | --- | --- |
 | Druid | Druid 37 or 38 (built against 38, tested on both). |
-| `fractalsqld` | A Java 17 or newer runtime (17, 21 or 25). The reasoning plugin links libcurl from the host. |
-| MCP server | OpenSSL's runtime library (`libssl.so.3` on Linux, Homebrew's `openssl@3` on macOS). |
+| `fractalsqld` | A Java 17 or newer runtime (17, 21 or 25), and memory for its heap: 1 GiB by default, set with `FSQLD_HEAP` (see [Memory](../docs/fractalsql-daemon.md#memory)). |
+| MCP server | A Java 17 or newer runtime. |
 
-The extension itself needs only the Java runtime Druid already has. The Linux binaries are built on Rocky Linux 9
-(glibc 2.34), so they run on anything at least that new. Platforms: Linux and macOS, on amd64 and arm64.
+The extension itself needs only the Java runtime Druid already has. Everything in a bundle is Java and scripts, so it
+does not depend on the distribution's C library.
 
-## Version table (v2.0.0)
+## Version table (v2.1.0)
 
 | Component | Version |
 | --- | --- |
-| FractalSQL for Druid extension (Community) | 2.0.0 (`SELECT fractal_version();`) |
+| FractalSQL for Druid extension (Community) | 2.1.0 (`SELECT fractal_version();`) |
 | Edition reported by `fractal_edition()` | `Community` |
-| `fractalsql-druid-mcp` | 2.0.0 (`fractalsql-druid-mcp --version`) |
-| Vendored reasoning plugin (`fractalsql-reasoning-http`) | see `include/REASONING_VERSION` |
-| FractalSQL core archive inside the native library | see `include/VERSION` |
+| `fractalsql-druid-mcp` | 2.1.0 (`fractalsql-druid-mcp --version`) |
+| FractalSQL core inside the extension and `fractalsqld`, and the reasoning provider | see `include/common/JAVA_VERSION` |
 | Druid | built against 38, tested on 37 and 38 |
 
-## Reasoning plugin
+## Reasoning provider
 
-The optional Cognition-tier plugin (`fractalsql-reasoning-http.so` / `.dylib`) is vendored per platform under
-`include/` and ships inside each bundle with its detached signature. A plugin is a shared object mapped into the
-service process, so the daemon will not load one that lacks a `.sig` verifying against the FractalSQLabs signing key
-built into it. Keep the two files together. Configuration is described in
+The optional Cognition-tier provider (`fractalsql-reasoning-http.jar`) is vendored under `include/common/` and ships
+inside each bundle with its detached signature. A provider is code loaded into the service process, so the daemon will
+not load one that lacks a `.sig` verifying against the FractalSQLabs signing key built into it. Keep the two files together. Configuration is described in
 [docs/reasoning-setup.md](../docs/reasoning-setup.md).
 
 ## Enterprise tier
 
 The enterprise library is licensed and is never part of the repository or of a public release. To enable the tier in a
-build you make yourself, drop `libfractalsql-enterprise-sovereign-c.so` and its `.sig` into `include/<platform>/`, beside the
-community core, the same place the reasoning plugin lives. `scripts/package.sh` then puts the pair under
+build you make yourself, drop `libfractalsql-enterprise-sovereign-java.jar` and its `.sig` into `include/common/`, beside the
+community engine, the same place the reasoning provider lives. `scripts/package.sh` then puts the pair under
 `fractalsqld/enterprise/` in the bundle, and the Docker build picks it up the same way. Point `enterprise_lib` in
 `fractalsqld.conf` at it (the example file has the path); the signature beside it is verified before it is loaded.
 

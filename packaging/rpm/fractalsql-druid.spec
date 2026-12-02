@@ -1,12 +1,13 @@
 Name:           fractalsql-druid
-Version:        %{?pkg_version}%{!?pkg_version:2.0.0}
+Version:        %{?pkg_version}%{!?pkg_version:2.1.0}
 Release:        1%{?dist}
+BuildArch:      noarch
 Summary:        FractalSQL for Apache Druid: the extension, fractalsqld and the MCP server
 License:        Apache-2.0
 Vendor:         FractalSQLabs
 Packager:       FractalSQLabs <ops@fractalsqlabs.io>
 URL:            https://github.com/FractalSQLabs/fractalsql-druid
-Requires:       (java-17-openjdk-headless or java-21-openjdk-headless or java-25-openjdk-headless), libcurl, openssl-libs
+Requires:       (java-17-openjdk-headless or java-21-openjdk-headless or java-25-openjdk-headless)
 %description
 The Druid extension JAR, fractalsqld (the reasoning, embedding and enterprise service that
 runs beside the Druid brokers), and fractalsql-druid-mcp (a Model Context Protocol server).

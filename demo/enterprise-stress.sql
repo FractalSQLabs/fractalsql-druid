@@ -49,7 +49,9 @@
 SELECT fractal_edition(), fractal_version();
 -- @call ledger {"action": "status"};
 
-SELECT fractal_ledger_reset_hard() AS "dropped";
+-- Resetting and compacting the ledger cannot be undone, so on a cluster with
+-- authorization no SQL statement may do it: the endpoint checks who is asking.
+-- @call ledger {"action": "reset_hard"};
 
 -- The documented precondition for engagement recording.
 SELECT fractal_diversify_enable();
@@ -60,10 +62,12 @@ SELECT fractal_diversify_enable();
 -- 64 truth events (positive reinforcement) and 64 shadow events
 -- (explicit rejection). The doc_ids are disjoint so nothing is
 -- resolved between the two ledgers.
-SELECT fractal_feedback_report(g, 'positive', 500) AS "event"
-  FROM UNNEST(ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64]) AS t(g);
-SELECT fractal_feedback_report(g, 'negative', 0) AS "event"
-  FROM UNNEST(ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64]) AS t(g);
+-- One call for each row of a query: the endpoint runs the query with your
+-- login and calls the function once per row.
+-- @call call {"function": "fractal_feedback_report",
+--             "query": "SELECT g, 'positive', 500 FROM UNNEST(ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64]) AS t(g)"};
+-- @call call {"function": "fractal_feedback_report",
+--             "query": "SELECT g, 'negative', 0 FROM UNNEST(ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64]) AS t(g)"};
 
 -- 64 + 64 = 128 events in all.
 SELECT fractal_ledger_truth_count() AS "truth_count",
@@ -78,7 +82,7 @@ SELECT fractal_ledger_truth_count() AS "truth_count",
 -- blob holds.
 SELECT fractal_ledger_flush() AS "sealed";
 SELECT fractal_ledger_load() AS "loaded";
-SELECT fractal_ledger_compact() AS "records";
+-- @call ledger {"action": "compact"};
 
 -- The chain verifies: every MAC matches, and every record carries the
 -- hash of the record before it. This one is not gated -- it reads the extension's own chain file, so it answers on a Community deployment too.
@@ -94,12 +98,12 @@ SELECT fractal_audit_unpack('') AS "audit_log";
 -- 4. The resets.
 -- ---------------------------------------------------------------------------
 -- Soft: the Shadow goes, the Truth stays.
-SELECT fractal_ledger_reset_soft() AS "dropped";
+-- @call ledger {"action": "reset_soft"};
 SELECT fractal_ledger_truth_count() AS "truth_count",
        fractal_ledger_shadow_count() AS "shadow_count";
 
 -- Hard: both go.
-SELECT fractal_ledger_reset_hard() AS "dropped";
+-- @call ledger {"action": "reset_hard"};
 SELECT fractal_ledger_truth_count() AS "truth_count",
        fractal_ledger_shadow_count() AS "shadow_count";
 

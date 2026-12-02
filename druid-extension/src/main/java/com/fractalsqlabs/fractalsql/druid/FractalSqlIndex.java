@@ -49,11 +49,6 @@ public class FractalSqlIndex {
 
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
-    /** The one message every index operation reports when the core has no IVF index. */
-    public static final String NO_IVF =
-            "fractalsql: this build of fractalsql-core does not carry the IVF index "
-                    + "(rebuild the core and refresh include/<platform>)";
-
     /** The rows one training or encoding batch carries. */
     private static final int BATCH = 500;
 
@@ -473,7 +468,7 @@ public class FractalSqlIndex {
         }
     }
 
-    private List<Row> sourceRows(String table, String idColumn, String vectorColumn) throws Exception
+    private static String sourceSql(String table, String idColumn, String vectorColumn)
     {
         final StringBuilder sql = new StringBuilder("SELECT ");
         if (idColumn != null && !idColumn.isEmpty()) {
@@ -481,19 +476,26 @@ public class FractalSqlIndex {
         }
         sql.append('"').append(vectorColumn.replace("\"", "\"\"")).append("\" AS \"__vec\" FROM \"")
                 .append(table.replace("\"", "\"\"")).append('"');
-        final List<Map<String, Object>> rows = service.query(sql.toString());
-        final List<Row> out = new ArrayList<>();
-        int position = 0;
-        for (Map<String, Object> row : rows) {
+        return sql.toString();
+    }
+
+    /**
+     * One pass over a source datasource's answer: each row that holds a vector goes to the handler, numbered by its id
+     * column, or by its position when there is none.
+     */
+    private static FractalSqlReads.Handler<Map<String, Object>> sourceRows(String idColumn,
+            FractalSqlReads.Handler<Row> handler)
+    {
+        final long[] next = new long[1];
+        return row -> {
+            final long position = next[0]++;
             final Object raw = row.get("__vec");
             if (raw == null) {
-                position++;
-                continue;
+                return FractalSqlReads.Take.SKIP;
             }
             final double[] vector = VectorText.parseVector(raw.toString());
             if (vector == null || vector.length == 0) {
-                position++;
-                continue;
+                return FractalSqlReads.Take.SKIP;
             }
             long id = position;
             if (idColumn != null && !idColumn.isEmpty()) {
@@ -512,10 +514,8 @@ public class FractalSqlIndex {
                     }
                 }
             }
-            out.add(new Row(id, vector));
-            position++;
-        }
-        return out;
+            return handler.accept(new Row(id, vector));
+        };
     }
 
     /** The cells of the index, as they are written: the cell, the row id, the codes and the payload. */
@@ -804,7 +804,7 @@ public class FractalSqlIndex {
         final int nlist = optionInt(opts, "nlist", 0);
         final int pcaDim = optionInt(opts, "pca_dim", 0);
         final int iters = optionInt(opts, "iters", 0);
-        final int sample = optionInt(opts, "sample", 0);
+        final int sampleRows = optionInt(opts, "sample", 0);
         final int seed = optionInt(opts, "seed", 1);
 
         // a rebuild (see rebuild()) names the generation it writes: the old cells stay in the datasource, ignored from then on
@@ -815,58 +815,73 @@ public class FractalSqlIndex {
                     "fractalsql: an index named '" + name + "' already exists; rebuild it or drop it");
         }
 
-        final List<Row> rows = sourceRows(table, idColumn, column);
-        if (rows.isEmpty()) {
-            throw new IllegalStateException("fractalsql: the datasource holds no rows with a vector");
-        }
-        final int dim = rows.get(0).vector.length;
-
-        final Entry entry = new Entry(name, table, column, idColumn, indexTable,
-                idColumn.isEmpty() ? "position" : "column", generation);
-
-        // ---- pass one: train
-        final Map<String, Object> begin = op("{\"op\":\"train_begin\",\"format\":\"" + format
-                + "\",\"dim\":" + dim + ",\"nlist\":" + nlist + ",\"pca_dim\":" + pcaDim
-                + ",\"iters\":" + iters + ",\"sample\":" + sample + ",\"seed\":" + seed + "}");
-        final String trainer = String.valueOf(begin.get("token"));
-        for (int i = 0; i < rows.size(); i += BATCH) {
-            final List<Row> batch = rows.subList(i, Math.min(i + BATCH, rows.size()));
-            op("{\"op\":\"train_add\",\"token\":\"" + trainer + "\",\"corpus\":"
-                    + jsonString(corpusText(batch)) + "}");
-        }
-        final Map<String, Object> trained = op("{\"op\":\"train_end\",\"token\":\"" + trainer + "\"}");
-        final String model = String.valueOf(trained.get("model"));
-        final String modelToken = String.valueOf(trained.get("token"));
-        entry.model = model;
-        entry.dim = (int) number(trained.get("dim"), dim);
-        entry.format = String.valueOf(trained.get("format"));
-        entry.nlist = (int) number(trained.get("nlist"), 0);
-        entry.codeBytes = (int) number(trained.get("code_bytes"), 0);
-        entry.rows = rows.size();
-        for (Row r : rows) {
-            entry.maxId = Math.max(entry.maxId, r.id);
-        }
-
-        // ---- pass two: encode, and write the cells
-        final List<CellRow> cells = new ArrayList<>();
-        for (int i = 0; i < rows.size(); i += BATCH) {
-            final List<Row> batch = rows.subList(i, Math.min(i + BATCH, rows.size()));
-            final Map<String, Object> encoded = op("{\"op\":\"encode\",\"token\":\"" + modelToken
-                    + "\",\"corpus\":" + jsonString(corpusText(batch)) + "}");
-            final List<?> cellList = (List<?>) encoded.get("cells");
-            final List<?> codeList = (List<?>) encoded.get("codes");
-            if (cellList == null || codeList == null || cellList.size() != batch.size()) {
-                throw new IllegalStateException("fractalsql: the encode pass did not answer for every row");
+        // The rows are read once into a temporary file, and each pass holds only one batch of them.
+        final List<Row> sample = new ArrayList<>();
+        final Entry entry;
+        final String modelToken;
+        try (FractalSqlService.RowFile source = service.spool(sourceSql(table, idColumn, column))) {
+            // ---- pass one: train
+            final List<Row> batch = new ArrayList<>(BATCH);
+            final String[] trainer = new String[1];
+            final int[] dim = new int[1];
+            source.forEach(sourceRows(idColumn, row -> {
+                if (trainer[0] == null) {
+                    dim[0] = row.vector.length;
+                    final Map<String, Object> begin = op("{\"op\":\"train_begin\",\"format\":\"" + format
+                            + "\",\"dim\":" + dim[0] + ",\"nlist\":" + nlist + ",\"pca_dim\":" + pcaDim
+                            + ",\"iters\":" + iters + ",\"sample\":" + sampleRows + ",\"seed\":" + seed + "}");
+                    trainer[0] = String.valueOf(begin.get("token"));
+                }
+                batch.add(row);
+                if (batch.size() == BATCH) {
+                    trainAdd(trainer[0], batch);
+                }
+                return FractalSqlReads.Take.SKIP;
+            }));
+            if (trainer[0] == null) {
+                throw new IllegalStateException("fractalsql: the datasource holds no rows with a vector");
             }
-            for (int r = 0; r < batch.size(); r++) {
-                final Row row = batch.get(r);
-                cells.add(new CellRow((int) number(cellList.get(r), 0), row.id,
-                        String.valueOf(codeList.get(r)), hex(toFp16(row.vector))));
+            if (!batch.isEmpty()) {
+                trainAdd(trainer[0], batch);
             }
-            writeCells(indexTable, name, entry.generation, cells.subList(cells.size() - batch.size(), cells.size()));
+            entry = new Entry(name, table, column, idColumn, indexTable,
+                    idColumn.isEmpty() ? "position" : "column", generation);
+            final Map<String, Object> trained = op("{\"op\":\"train_end\",\"token\":\"" + trainer[0] + "\"}");
+            final String model = String.valueOf(trained.get("model"));
+            modelToken = String.valueOf(trained.get("token"));
+            entry.model = model;
+            entry.dim = (int) number(trained.get("dim"), dim[0]);
+            entry.format = String.valueOf(trained.get("format"));
+            entry.nlist = (int) number(trained.get("nlist"), 0);
+            entry.codeBytes = (int) number(trained.get("code_bytes"), 0);
+
+            // ---- pass two: encode, write the cells, and draw the rows the calibration looks at
+            final java.util.Random draw = new java.util.Random(seed);
+            final long[] seen = new long[1];
+            source.forEach(sourceRows(idColumn, row -> {
+                entry.maxId = Math.max(entry.maxId, row.id);
+                final long n = seen[0]++;
+                if (sample.size() < CALIB_MAX_ROWS) {
+                    sample.add(row);
+                } else {
+                    final long at = (long) (draw.nextDouble() * (n + 1));
+                    if (at < CALIB_MAX_ROWS) {
+                        sample.set((int) at, row);
+                    }
+                }
+                batch.add(row);
+                if (batch.size() == BATCH) {
+                    encodeAndWrite(entry, modelToken, batch);
+                }
+                return FractalSqlReads.Take.SKIP;
+            }));
+            if (!batch.isEmpty()) {
+                encodeAndWrite(entry, modelToken, batch);
+            }
+            entry.rows = Math.toIntExact(seen[0]);
         }
 
-        calibrate(entry, rows, modelToken, optionInt(opts, "calibration_samples", 200),
+        calibrate(entry, sample, modelToken, optionInt(opts, "calibration_samples", 200),
                 number(opts.get("target_recall"), 0.95), seed);
 
         entry.state = "ready";
@@ -888,6 +903,32 @@ public class FractalSqlIndex {
         out.put("nprobe_default", entry.nprobeDefault);
         out.put("calibration", calibrationDoc(entry));
         return out;
+    }
+
+    private void trainAdd(String trainer, List<Row> batch)
+    {
+        op("{\"op\":\"train_add\",\"token\":\"" + trainer + "\",\"corpus\":" + jsonString(corpusText(batch)) + "}");
+        batch.clear();
+    }
+
+    /** Encodes a batch with the trained model, writes its cells and empties it. */
+    private void encodeAndWrite(Entry entry, String modelToken, List<Row> batch) throws Exception
+    {
+        final Map<String, Object> encoded = op("{\"op\":\"encode\",\"token\":\"" + modelToken
+                + "\",\"corpus\":" + jsonString(corpusText(batch)) + "}");
+        final List<?> cellList = (List<?>) encoded.get("cells");
+        final List<?> codeList = (List<?>) encoded.get("codes");
+        if (cellList == null || codeList == null || cellList.size() != batch.size()) {
+            throw new IllegalStateException("fractalsql: the encode pass did not answer for every row");
+        }
+        final List<CellRow> cells = new ArrayList<>(batch.size());
+        for (int r = 0; r < batch.size(); r++) {
+            final Row row = batch.get(r);
+            cells.add(new CellRow((int) number(cellList.get(r), 0), row.id,
+                    String.valueOf(codeList.get(r)), hex(toFp16(row.vector))));
+        }
+        writeCells(entry.indexTable, entry.name, entry.generation, cells);
+        batch.clear();
     }
 
     private static final int CALIB_MIN_ROWS = 12;
@@ -1035,13 +1076,17 @@ public class FractalSqlIndex {
         final Health h = new Health();
         final double den = Math.max(1L, entry.rows);
         try {
-            final List<Row> rows = sourceRows(entry.sourceTable, entry.idColumn, entry.sourceColumn);
-            h.now = rows.size();
-            for (Row r : rows) {
-                if (r.id > entry.maxId) {
-                    h.added++;
-                }
-            }
+            final long[] counted = new long[2];
+            service.forEachRow(sourceSql(entry.sourceTable, entry.idColumn, entry.sourceColumn),
+                    sourceRows(entry.idColumn, r -> {
+                        counted[0]++;
+                        if (r.id > entry.maxId) {
+                            counted[1]++;
+                        }
+                        return FractalSqlReads.Take.SKIP;
+                    }));
+            h.now = counted[0];
+            h.added = counted[1];
             h.deleted = Math.max(0L, entry.rows - (h.now - h.added));
         } catch (Exception e) {
             final String m = String.valueOf(e.getMessage()).toLowerCase(java.util.Locale.ROOT);
@@ -1141,55 +1186,53 @@ public class FractalSqlIndex {
         if (entry == null) {
             throw new IllegalStateException("fractalsql: no index named '" + name + "'");
         }
-        final List<Row> delta = new ArrayList<>();
-        for (Row r : sourceRows(entry.sourceTable, entry.idColumn, entry.sourceColumn)) {
-            if (r.id > entry.maxId) {
-                delta.add(r);
-            }
-        }
         final Map<String, Object> out = new LinkedHashMap<>();
         out.put("name", name);
-        if (delta.isEmpty()) {
+        final long[] added = new long[1];
+        final long[] maxId = {entry.maxId};
+        final String[] token = new String[1];
+        final List<Row> batch = new ArrayList<>(BATCH);
+        try (FractalSqlService.RowFile source =
+                service.spool(sourceSql(entry.sourceTable, entry.idColumn, entry.sourceColumn))) {
+            source.forEach(sourceRows(entry.idColumn, row -> {
+                if (row.id <= entry.maxId) {
+                    return FractalSqlReads.Take.SKIP;
+                }
+                if (token[0] == null) {
+                    token[0] = String.valueOf(op("{\"op\":\"open\",\"model\":\"" + entry.model + "\"}").get("token"));
+                }
+                added[0]++;
+                maxId[0] = Math.max(maxId[0], row.id);
+                batch.add(row);
+                if (batch.size() == BATCH) {
+                    encodeAndWrite(entry, token[0], batch);
+                }
+                return FractalSqlReads.Take.SKIP;
+            }));
+            if (!batch.isEmpty()) {
+                encodeAndWrite(entry, token[0], batch);
+            }
+        } finally {
+            if (token[0] != null) {
+                try {
+                    op("{\"op\":\"close\",\"token\":\"" + token[0] + "\"}");
+                } catch (RuntimeException e) {
+                    // closing must not mask the result
+                }
+            }
+        }
+        if (added[0] == 0) {
             out.put("added", 0);
             out.put("rows", entry.rows);
             out.put("generation", entry.generation);
             out.put("refreshed", false);
             return out;
         }
-        final Map<String, Object> opened = op("{\"op\":\"open\",\"model\":\"" + entry.model + "\"}");
-        final String token = String.valueOf(opened.get("token"));
-        long maxId = entry.maxId;
-        try {
-            for (int i = 0; i < delta.size(); i += BATCH) {
-                final List<Row> batch = delta.subList(i, Math.min(i + BATCH, delta.size()));
-                final Map<String, Object> encoded = op("{\"op\":\"encode\",\"token\":\"" + token
-                        + "\",\"corpus\":" + jsonString(corpusText(batch)) + "}");
-                final List<?> cellList = (List<?>) encoded.get("cells");
-                final List<?> codeList = (List<?>) encoded.get("codes");
-                if (cellList == null || codeList == null || cellList.size() != batch.size()) {
-                    throw new IllegalStateException("fractalsql: the encode pass did not answer for every row");
-                }
-                final List<CellRow> cells = new ArrayList<>();
-                for (int r = 0; r < batch.size(); r++) {
-                    final Row row = batch.get(r);
-                    cells.add(new CellRow((int) number(cellList.get(r), 0), row.id,
-                            String.valueOf(codeList.get(r)), hex(toFp16(row.vector))));
-                    maxId = Math.max(maxId, row.id);
-                }
-                writeCells(entry.indexTable, entry.name, entry.generation, cells);
-            }
-        } finally {
-            try {
-                op("{\"op\":\"close\",\"token\":\"" + token + "\"}");
-            } catch (RuntimeException e) {
-                // closing must not mask the result
-            }
-        }
-        entry.maxId = maxId;
-        entry.rows += delta.size();
+        entry.maxId = maxId[0];
+        entry.rows += Math.toIntExact(added[0]);
         writeMeta(entry);
         touched.put(entry.name, System.currentTimeMillis());
-        out.put("added", delta.size());
+        out.put("added", Math.toIntExact(added[0]));
         out.put("rows", entry.rows);
         out.put("generation", entry.generation);
         out.put("refreshed", true);
@@ -1319,11 +1362,14 @@ public class FractalSqlIndex {
             // the rows added after the build are not in the cells: scan them exactly
             long scanned = (long) number(found.get("rows_scanned"), 0);
             final List<Row> delta = new ArrayList<>();
-            for (Row r : sourceRows(entry.sourceTable, entry.idColumn, entry.sourceColumn)) {
-                if (r.id > entry.maxId && (ids == null || ids.contains(r.id))) {
-                    delta.add(r);
-                }
-            }
+            service.forEachRow(sourceSql(entry.sourceTable, entry.idColumn, entry.sourceColumn),
+                    sourceRows(entry.idColumn, r -> {
+                        if (r.id > entry.maxId && (ids == null || ids.contains(r.id))) {
+                            delta.add(r);
+                            return FractalSqlReads.Take.KEEP;
+                        }
+                        return FractalSqlReads.Take.SKIP;
+                    }));
             if (!delta.isEmpty()) {
                 hits.addAll(exactScore(delta, queryVector, k));
                 scanned += delta.size();
@@ -1374,11 +1420,14 @@ public class FractalSqlIndex {
     {
         final List<Row> rows = new ArrayList<>();
         if (!ids.isEmpty()) {
-            for (Row r : sourceRows(entry.sourceTable, entry.idColumn, entry.sourceColumn)) {
-                if (ids.contains(r.id)) {
-                    rows.add(r);
-                }
-            }
+            service.forEachRow(sourceSql(entry.sourceTable, entry.idColumn, entry.sourceColumn),
+                    sourceRows(entry.idColumn, r -> {
+                        if (ids.contains(r.id)) {
+                            rows.add(r);
+                            return FractalSqlReads.Take.KEEP;
+                        }
+                        return FractalSqlReads.Take.SKIP;
+                    }));
         }
         final Map<String, Object> out = new LinkedHashMap<>();
         out.put("index", entry.name);

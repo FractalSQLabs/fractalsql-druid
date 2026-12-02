@@ -79,7 +79,7 @@ class H(BaseHTTPRequestHandler):
         if q.strip().upper() == "SELECT 1":
             return [[1]]
         if "FRACTAL_VERSION" in q.upper():
-            return [["2.0.0"]]
+            return [["2.1.0"]]
         if req.get("header"):
             return [["c1", "c2"], [1, "a"]]
         n = rotate()
@@ -154,6 +154,16 @@ class H(BaseHTTPRequestHandler):
             if n % 11 == 0:
                 return self._send(st, "x" * 900, "text/plain")
             return self._send(st, json.dumps(kinds[n % len(kinds)]))
+        if mode == "execoff" and path.startswith("/fractalsql/agent/"):
+            # a node with druid.fractalsql.auto_execute = off: a request to run is refused, one that only asks for SQL is not
+            try:
+                asked = bool(json.loads(body or b"{}").get("auto_execute"))
+            except ValueError:
+                asked = False
+            if asked:
+                return self._send(400, json.dumps({"error": "fractalsql: execution is disabled (druid.fractalsql.auto_execute is off); "
+                                                            "call with auto_execute false to get the validated SQL without running it"}))
+            return self._send(200, json.dumps({"execution_status": "success", "generated_sql": "SELECT 1", "result_json": None}))
         if mode == "notjson":
             return self._send(200, "<html>proxy error</html>", "text/html")
         if mode == "scalar":

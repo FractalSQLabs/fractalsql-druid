@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Open statement handles, one per UDF_INIT until its UDF_DEINIT.
@@ -21,19 +22,24 @@ final class HandleTable {
     /** One open handle. */
     static final class Handle {
         final long id;
-        final int fnIndex;
         final String name;
-        final long nativePtr;
-        final int nargs;
+        final Udf.Kind kind;
+        final Udf.Body body;
+        /** The kinds the function asked for its values in. */
+        final int[] types;
+        final long maxLength;
         final long owner;
+        /** Set by a cancel, and cleared by the call it stops. */
+        final AtomicBoolean cancelled = new AtomicBoolean();
 
-        Handle(long id, int fnIndex, String name, long nativePtr, int nargs, long owner)
+        Handle(long id, String name, Udf.Kind kind, Udf.Body body, int[] types, long maxLength, long owner)
         {
             this.id = id;
-            this.fnIndex = fnIndex;
             this.name = name;
-            this.nativePtr = nativePtr;
-            this.nargs = nargs;
+            this.kind = kind;
+            this.body = body;
+            this.types = types;
+            this.maxLength = maxLength;
             this.owner = owner;
         }
     }
@@ -74,7 +80,7 @@ final class HandleTable {
         if (h == null) {
             return false;
         }
-        Native.cancel(h.nativePtr);
+        h.cancelled.set(true);
         return true;
     }
 

@@ -9,9 +9,9 @@ The cluster's daemon must point at a provider; the build_test mock is enough.
 
 The nine agents the other hosts' gates cover (detect_loop, detour_classify,
 network_coverage_alert, patient_deterioration_triage, rebalance_sibling,
-recall_hybrid, regime_triage, schedule_workload, track_anomaly) are the JVM
-daemon's: the C daemon has no agent layer, so the coverage has to run against
-the JVM extension over the MCP, which is how a Druid deployment reaches them.
+recall_hybrid, regime_triage, schedule_workload, track_anomaly) are the
+extension's, so they are run over the MCP, which is how a Druid deployment
+reaches them.
 
 Each agent gets the fixture it documents: a datasource to search, an inline
 vector where the agent takes one, an inline series where it takes one. The

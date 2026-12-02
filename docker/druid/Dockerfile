@@ -10,9 +10,9 @@
 # at extensions/fractalsql-druid/fractalsql-druid.jar before
 # "docker compose build" runs.
 #
-# The reasoning plugin, libcurl and the enterprise library are NOT in this
-# image. They belong to fractalsqld, which runs as its own service, so
-# the Druid image stays distroless and dependency-free.
+# The reasoning plugin and the enterprise library are NOT in this image.
+# They belong to fractalsqld, which runs as its own service, so the Druid
+# image stays distroless and dependency-free.
 
 # Druid 37 and 38 are supported; build against 37 with DRUID_VERSION=37.0.0 (docker compose reads FSQL_DRUID_VERSION).
 ARG DRUID_VERSION=38.0.0

@@ -32,6 +32,10 @@
 #
 #     docker compose -f docker/docker-compose.yml --profile multihost up -d
 
+# The services start with bin/run-druid, so each one's memory comes from the image's micro-quickstart
+# jvm.config (and the ingest tasks' from druid.indexer.runner.javaOptsArray). To change a heap, mount your own
+# jvm.config over conf/druid/single-server/micro-quickstart/<service>/jvm.config. The DRUID_XMX variable of the
+# image's other entry point has no effect here.
 x-druid-common: &druid-common
   image: fractalsql-druid:druid
   build:
@@ -41,7 +45,6 @@ x-druid-common: &druid-common
       DRUID_VERSION: ${FSQL_DRUID_VERSION:-38.0.0}
   environment: &druid-env
     DRUID_SINGLE_NODE_CONF: "micro-quickstart"
-    DRUID_XMX: "1g"
   volumes:
     - ./druid/common.runtime.properties:/opt/druid/conf/druid/single-server/micro-quickstart/_common/common.runtime.properties:ro
     - ./druid/seed:/demo/seed:ro
@@ -49,6 +52,8 @@ x-druid-common: &druid-common
 # The daemon's settings, shared by every fractalsqld in this file. The same key and provider on each
 # daemon is what a multi-host deployment looks like: each host gets the same configuration.
 x-fractalsqld-env: &fsqld-env
+  # Extra JVM options for the daemon. Its heap already follows the memory limit below (docs/docker-demo.md, "Daemon memory").
+  FSQLD_JAVA_OPTS: ${FSQLD_JAVA_OPTS:-}
   FSQL_HMAC_KEY: ${FSQL_HMAC_KEY:?set FSQL_HMAC_KEY (openssl rand -hex 32)}
   FSQLD_REASONING_URL: ${FSQLD_REASONING_URL:-}
   FSQLD_REASONING_MODEL: ${FSQLD_REASONING_MODEL:-}
@@ -64,11 +69,30 @@ x-fractalsqld-env: &fsqld-env
   # The chat context's answer shape: text (default), code or json.
   FSQL_REASONING_HTTP_RESPONSE_MODE: ${FSQL_REASONING_HTTP_RESPONSE_MODE:-}
   FSQL_REASONING_HTTP_TIMEOUT_MS: ${FSQL_REASONING_HTTP_TIMEOUT_MS:-300000}
+  # A model may stay quiet while it thinks. Without this a slow reply is cut off long before the timeout above.
+  FSQL_REASONING_HTTP_LOW_SPEED_SECS: ${FSQL_REASONING_HTTP_LOW_SPEED_SECS:-300}
+  # The rest reach the daemon only when they are set in your shell or .env file.
+  FSQL_REASONING_HTTP_LOW_SPEED_BPS:
+  FSQL_REASONING_HTTP_MAX_RETRIES:
+  FSQL_REASONING_HTTP_AUTH_TYPE:
+  FSQL_REASONING_HTTP_AWS_REGION:
+  AWS_ACCESS_KEY_ID:
+  AWS_SECRET_ACCESS_KEY:
+  AWS_SESSION_TOKEN:
+  FRACTALSQL_TEXT_TO_SQL_ALLOWED_STATEMENTS:
+  FRACTALSQL_TEXT_TO_SQL_MAX_ATTEMPTS:
+  FRACTALSQL_TEXT_TO_SQL_USE_REVIEW:
+  FRACTALSQL_ENTERPRISE_LEDGER_KEY:
+  FRACTALSQL_LEDGER_RETENTION:
+  FRACTALSQL_LEDGER_MAX_BYTES:
+  FRACTALSQL_AUDIT_REQUIRE_ACTOR:
+  FSQL_AUDIT_REDACT:
 
 x-fractalsqld-health: &fsqld-health
   test: ["CMD-SHELL", "fsqlctl -s /run/fractalsql/fractalsqld.sock -k /run/fractalsql/hmac.key ping"]
-  interval: 5s
-  timeout: 5s
+  # Each check starts a small JVM beside the daemon, so it is not run more often than needed.
+  interval: 15s
+  timeout: 10s
   retries: 20
 
 services:
@@ -84,6 +108,8 @@ services:
     image: fractalsqld:druid
     container_name: fractalsql-druid-fractalsqld
     restart: unless-stopped
+    # 1 GiB serves the largest request the protocol allows. 256m is enough for the demo on a small machine.
+    mem_limit: ${FSQLD_MEMORY:-1g}
     environment: *fsqld-env
     volumes:
       - fsqld_run:/run/fractalsql
@@ -200,6 +226,7 @@ services:
     image: fractalsqld:druid
     container_name: fractalsql-druid-fractalsqld-b
     restart: unless-stopped
+    mem_limit: ${FSQLD_MEMORY:-1g}
     environment:
       <<: *fsqld-env
       # Normally the same as the first daemon's. The gate gives it a different name so a reply shows which daemon answered.

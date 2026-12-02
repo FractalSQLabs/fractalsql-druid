@@ -18,6 +18,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 broker_a, broker_b, cont_a, cont_b, scripts, work = sys.argv[1:7]
@@ -39,7 +40,11 @@ def sh(*args, timeout=120):
 def q(base, sql):
     req = urllib.request.Request(base + "/druid/v2/sql", data=json.dumps({"query": sql, "resultFormat": "array"}).encode(),
                                  headers={"Content-Type": "application/json"})
-    return json.loads(urllib.request.urlopen(req, timeout=60).read())
+    try:
+        return json.loads(urllib.request.urlopen(req, timeout=60).read())
+    except urllib.error.HTTPError as e:
+        # say what the node answered, not just the status: this is what explains a refusal or a failure
+        raise SystemExit("FAIL %s answered HTTP %d to %s: %s" % (base, e.code, sql[:80], e.read().decode("utf-8", "replace")[:600]))
 
 
 def audit(base, n):
@@ -73,6 +78,23 @@ if any(sh("docker", "exec", c, "grep", "-q", "^enterprise_ledger_path", "/run/fr
        for c in (cont_a, cont_b)):
     print("skip: the daemons have no ledger (stage the enterprise library: docs/docker-demo.md, 'The enterprise tier')")
     sys.exit(77)
+
+
+def wait_ready(base, seconds=240):
+    """A node that was restarted a moment ago (an earlier gate does that) can answer 5xx until its daemon link is back."""
+    end = time.time() + seconds
+    while True:
+        try:
+            q(base, "SELECT FRACTAL_AUDIT_LOG('collect-test', '{\"ready\":1}')")
+            return
+        except SystemExit as e:
+            if time.time() > end:
+                raise
+            time.sleep(5)
+
+
+wait_ready(broker_a)
+wait_ready(broker_b)
 audit(broker_a, 1)
 audit(broker_b, 1)
 

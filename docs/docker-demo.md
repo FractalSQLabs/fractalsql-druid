@@ -30,7 +30,7 @@ Druid install is required.
 One command, no flags, gives you the bare minimum:
 
 - **A Druid cluster** with the FractalSQL extension loaded on every node:
-  the JAR (with its native payload) at
+  the JAR at
   `/opt/druid/extensions/fractalsql-druid/`, and
   `druid.fractalsql.daemon_socket` in `docker/druid/common.runtime.properties`
   pointing it at the daemon.
@@ -56,7 +56,7 @@ extension is alive and which edition it is:
 curl -s -X POST -H 'Content-Type: application/json' \
   --data-binary '{"query":"SELECT fractal_edition(), fractal_version()"}' \
   http://localhost:8888/druid/v2/sql
-# expect: [{"EXPR$0":"Community","EXPR$1":"2.0.0"}]
+# expect: [{"EXPR$0":"Community","EXPR$1":"2.1.0"}]
 ```
 
 Run any demo (re-runnable; each recreates its own fixture datasource):
@@ -163,11 +163,10 @@ export FSQL_REASONING_HTTP_TIMEOUT_MS=300000
 
 Each `FSQLD_<KEY>` becomes a key in `fractalsqld.conf` (`FSQLD_REASONING_URL`
 sets `reasoning_url`). These are operator settings that a query's context cannot
-change; see [Reasoning Setup](reasoning-setup.md). After changing them, recreate
-the stack:
+change; see [Reasoning Setup](reasoning-setup.md). After changing them, apply
+them:
 
 ```bash
-docker compose -f docker/docker-compose.yml down -v
 docker compose -f docker/docker-compose.yml up -d
 ```
 
@@ -176,7 +175,7 @@ server to run: see
 [reasoning-setup.md](reasoning-setup.md#docker-model-runner-dmr) and point
 `FSQLD_REASONING_URL` and `FSQLD_EMBED_URL` at it.
 
-Until a provider is configured, the cognition calls return a clean error.
+Until a provider is configured, the cognition SQL functions return `NULL` and the reasoning endpoints report that no provider is configured.
 CPU-only inference can take several minutes per query on modest hardware; the
 timeout above is the cold-model-load budget (see the hardware section of
 [Reasoning Setup](reasoning-setup.md)).
@@ -186,6 +185,28 @@ timeout above is the cold-model-load budget (see the hardware section of
 python3 demo/run_demo.py --file demo/demo-vertical-rf-spectrum-sensing.sql
 # the reasoning step now produces a full narrative
 ```
+
+### Daemon memory
+
+`fractalsqld` has a memory limit of its own, 1 GiB unless `FSQLD_MEMORY` says
+otherwise, and its Java heap follows that limit:
+
+```bash
+FSQLD_MEMORY=256m docker compose -f docker/docker-compose.yml up -d   # a small machine
+FSQLD_MEMORY=2g   docker compose -f docker/docker-compose.yml up -d   # room for many large requests at once
+```
+
+| `FSQLD_MEMORY` | Heap | Largest request | For |
+| --- | --- | --- | --- |
+| `256m` | 128 MiB | 22 MiB | the demo kits on a small machine |
+| `512m` | 358 MiB | 68 MiB | most workloads |
+| `1g` (default) | 716 MiB | 80 MiB, the protocol's limit | every request the extension can send |
+| `2g` | 1433 MiB | 80 MiB | several of the largest requests side by side |
+
+Large requests that arrive together take turns; one too large for the limit is
+refused with a message saying so. The daemon logs what it can serve:
+`docker logs fractalsql-druid-fractalsqld | grep heap`. For other JVM options set
+`FSQLD_JAVA_OPTS`, and see [Memory](fractalsql-daemon.md#memory).
 
 ### 3. The demo datasource
 
@@ -199,8 +220,7 @@ scripts/ingest-demo.sh
 
 ### 4. Try the MCP server
 
-The repo's [`mcp/`](../mcp/) directory builds the production MCP server
-binary. It is a client of Druid's SQL endpoint and of the extension's
+The repo's [`mcp/`](../mcp/) directory builds the production MCP server. It is a client of Druid's SQL endpoint and of the extension's
 `/fractalsql` endpoints — see [MCP Plugin](mcp-plugin.md).
 
 ---
@@ -272,19 +292,19 @@ FractalSQL Enterprise core. It is not in the extension JAR or the community drop
 so the demo runs without it and the gated calls report the tier as not loaded.
 
 To enable it, put the library and its detached Ed25519 signature in
-`include/<platform>/`, beside the community core, and rebuild the daemon image:
+`include/common/`, beside the community engine, and rebuild the daemon image:
 
 ```bash
 # The .sig MUST sit beside the library: the daemon verifies the signature
 # over the library's exact bytes before it loads it.
-cp libfractalsql-enterprise-sovereign-c.so libfractalsql-enterprise-sovereign-c.so.sig \
-   include/linux-x86_64/
+cp libfractalsql-enterprise-sovereign-java.jar libfractalsql-enterprise-sovereign-java.jar.sig \
+   include/common/
 
 docker compose -f docker/docker-compose.yml build fractalsqld
 docker compose -f docker/docker-compose.yml up -d --force-recreate
 ```
 
-The build takes the pair from `include/<platform>/` when it is there and leaves
+The build takes the pair from `include/common/` when it is there and leaves
 the tier off when it is not. Git ignores the files, and an image built with them
 contains the licensed library, so do not push it. The container's entrypoint sets
 `enterprise_lib` and `enterprise_ledger_path` itself.
@@ -297,8 +317,8 @@ curl -s -X POST -H 'Content-Type: application/json' \
 ```
 
 ```json
-{"loaded": true, "library": "/opt/fractalsql/libfractalsql-enterprise-sovereign-c.so",
- "ledger_path": "/opt/druid/var/fractalsql/fractalsql_ledger.dat",
+{"loaded": true, "library": "/opt/fractalsql/enterprise/libfractalsql-enterprise-sovereign-java.jar",
+ "ledger_path": "/var/lib/fractalsql/fractalsql_ledger.dat",
  "edition": "Community", "destructive_locked": false}
 ```
 
@@ -318,7 +338,7 @@ The extension is verified against a live Druid, end to end:
 ```
 
 The gates cover the daemons (build, protocol conformance, security and
-config), the extension (native payload, unit tests, packaged JAR), the MCP
+config), the extension (unit tests, packaged JAR), the MCP
 server, and then, against a live stack, the SQL functions, the service
 endpoints, every MCP tool family and the demo runner. `./build_test.sh --list`
 prints the full matrix.
@@ -347,5 +367,5 @@ python3 demo/run_demo.py --file demo/benchmark-api-reference.sql
 docker compose -f docker/docker-compose.yml down -v
 ```
 
-`-v` removes the named volumes (Druid's segment and metadata storage); drop it to
-keep them.
+`-v` removes the named volumes: Druid's segment and metadata storage **and the
+enterprise ledger**. Drop it to keep them.

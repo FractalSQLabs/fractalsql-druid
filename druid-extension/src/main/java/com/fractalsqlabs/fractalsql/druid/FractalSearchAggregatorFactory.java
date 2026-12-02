@@ -269,8 +269,13 @@ public class FractalSearchAggregatorFactory extends AggregatorFactory {
     @Override
     public byte[] getCacheKey()
     {
-        return (name + "|" + columnName + "|" + Arrays.hashCode(refinedQuery))
-                .getBytes(StandardCharsets.UTF_8);
+        // The whole vector: a short hash of it would let two searches share one cached answer.
+        final byte[] label = (name + "\u0000" + columnName + "\u0000").getBytes(StandardCharsets.UTF_8);
+        final ByteBuffer key = ByteBuffer.allocate(label.length + Double.BYTES * refinedQuery.length).put(label);
+        for (double value : refinedQuery) {
+            key.putDouble(value);
+        }
+        return key.array();
     }
 
     @Override
@@ -331,7 +336,7 @@ public class FractalSearchAggregatorFactory extends AggregatorFactory {
                 // best match. Skip it.
                 return;
             }
-            final double d = Native.cosineDistance(row, refinedQuery);
+            final double d = Core.cosineDistance(row, refinedQuery);
             if (d < best) {
                 best = d;
             }
@@ -430,7 +435,7 @@ public class FractalSearchAggregatorFactory extends AggregatorFactory {
             if (row == null || row.length != refinedQuery.length) {
                 return;
             }
-            final double d = Native.cosineDistance(row, refinedQuery);
+            final double d = Core.cosineDistance(row, refinedQuery);
             if (d < buffer.getDouble(position)) {
                 buffer.putDouble(position, d);
             }

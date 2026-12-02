@@ -905,9 +905,9 @@ SELECT fractal_vector_hamming_distance(
 -- the operator's settings are refused, and a request that tried
 -- would be an error rather than a change.
 -- ---------------------------------------------------------------------------
-SELECT fractal_config_set('think.level', '1', 'bmkref') AS "set";
+SELECT fractal_config_set('think', 'low', 'bmkref') AS "set";
 
-SELECT fractal_config_get('think.level', 'bmkref') AS "get";
+SELECT fractal_config_get('think', 'bmkref') AS "get";
 
 SELECT fractal_config_list('bmkref') AS "session_overrides";
 

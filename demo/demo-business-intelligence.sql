@@ -691,7 +691,8 @@ ORDER BY "customer_id";
 -- added on top of it in Section 3.
 -- ---------------------------------------------------------------------------
 -- @call agent/data_analyst {"question": "How many customers do we have, and what is our total revenue in cents? The table bi_customers has columns id (long), name (varchar), segment (varchar), status (varchar); the table bi_orders has columns id (long), customer_id (long), total_cents (long), month_offset (long) and the timestamp column __time (timestamp). Count every customer, and sum total_cents over every order.",
---                          "table_names": ["bi_customers", "bi_orders"]} AS bi_lookup;
+--                          "table_names": ["bi_customers", "bi_orders"],
+--                          "auto_execute": 1} AS bi_lookup;
 
 SELECT "generated_sql" AS "sql_text", "execution_status" FROM "bi_lookup";
 
