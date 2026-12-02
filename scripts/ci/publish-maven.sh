@@ -34,13 +34,56 @@ api="https://api.github.com"
 owner="${repository%%/*}"
 url="https://maven.pkg.github.com/$(echo "$repository" | tr 'A-Z' 'a-z')"
 out="$(mktemp)"
-trap 'rm -f "$out"' EXIT
+first="$(mktemp)"
+merged=""
+trap 'rm -f "$out" "$first" ${merged:+"$merged"}' EXIT
 
 upload() {
   local with="${1:-$settings}"
   mvn -B -s "$with" deploy:deploy-file \
     -Dfile="$jar" -DpomFile="$pom" \
     -DrepositoryId=github -Durl="$url" >"$out" 2>&1
+}
+
+# The first failure is kept: a later attempt says why it failed, but the first
+# says why the upload did not go through at all.
+keep_first() {
+  [ -s "$first" ] || cp "$out" "$first"
+}
+
+# Maven reads one settings file, and the mirror file carries the mirror but no
+# credentials: used on its own it uploads with none, and GitHub Packages answers
+# 401. The mirror is therefore merged into the settings that carry the
+# credentials, so the fallback asks the mirror for the plugins and still
+# authenticates the upload.
+mirror_settings() {
+  local merged="$1"
+  python3 - "$settings" "$mirror" "$merged" <<'PY'
+import re, sys
+
+credentials, mirror, out = sys.argv[1:4]
+
+
+def block(text, tag):
+    m = re.search(r"<%s\b.*?</%s>" % (tag, tag), text, re.S)
+    return m.group(0) if m else ""
+
+
+creds = open(credentials, encoding="utf-8").read()
+mirr = open(mirror, encoding="utf-8").read()
+servers = block(creds, "servers")
+mirrors = block(mirr, "mirrors")
+if not servers:
+    sys.exit("the settings file carries no <servers> to authenticate the upload with")
+if not mirrors:
+    sys.exit("the mirror file carries no <mirrors>")
+doc = ('<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0" '
+       'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+       'xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 '
+       'https://maven.apache.org/xsd/settings-1.0.0.xsd">'
+       + servers + mirrors + "</settings>")
+open(out, "w", encoding="utf-8").write(doc)
+PY
 }
 
 # The id the packages API knows this version by. A Maven package is listed under its artifact id,
@@ -93,6 +136,7 @@ while :; do
     echo "the extension jar $version is published to GitHub Packages"
     exit 0
   fi
+  keep_first
 
   if grep -q "HTTP Status: 409" "$out"; then
     if [ "${FSQL_PUBLISH_REPLACE:-0}" != 1 ]; then
@@ -116,15 +160,28 @@ while :; do
   if [ "$attempt" -ge 3 ]; then
     echo "the upload did not go through:"
     tail -20 "$out" >&2
+    echo "the first attempt said:"
+    tail -20 "$first" >&2
     exit 1
   fi
   attempt=$((attempt + 1))
   if [ "$attempt" = 3 ] && [ -n "$mirror" ]; then
     # Central refuses a runner that asks for a lot at once, and that refusal can outlast a wait.
     echo "Central is refusing this runner; asking the mirror instead"
-    upload "$mirror" && { echo "the extension jar $version is published to GitHub Packages"; exit 0; }
+    # The mirror carries the credentials with it: a mirror file alone would upload
+    # without them, and GitHub Packages would answer 401.
+    merged="$(mktemp)"
+    if mirror_settings "$merged"; then
+      upload "$merged" && { echo "the extension jar $version is published to GitHub Packages"; exit 0; }
+    else
+      echo "the mirror settings could not be combined with the upload credentials"
+    fi
+    rm -f "$merged"
+    merged=""
     echo "the upload did not go through:"
     tail -20 "$out" >&2
+    echo "the first attempt said:"
+    tail -20 "$first" >&2
     exit 1
   fi
   echo "the upload did not go through; trying again in 20s"

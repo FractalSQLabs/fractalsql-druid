@@ -19,9 +19,9 @@ import java.util.regex.Pattern;
 public final class Main {
 
     static final String NAME = "fractalsql-druid-mcp";
-    static final String VERSION = "2.1.0";
+    static final String VERSION = "2.1.1";
     /** The extension version this server was built for; another one is reported, not refused. */
-    static final String ENGINE_VERSION = "2.1.0";
+    static final String ENGINE_VERSION = "2.1.1";
 
     private static final Pattern LEADING = Pattern.compile("\\s*([+-]?[0-9]+).*", Pattern.DOTALL);
     private static final Pattern WHOLE = Pattern.compile("\\s*[+-]?[0-9]+");

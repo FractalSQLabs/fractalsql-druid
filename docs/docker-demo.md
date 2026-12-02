@@ -56,7 +56,7 @@ extension is alive and which edition it is:
 curl -s -X POST -H 'Content-Type: application/json' \
   --data-binary '{"query":"SELECT fractal_edition(), fractal_version()"}' \
   http://localhost:8888/druid/v2/sql
-# expect: [{"EXPR$0":"Community","EXPR$1":"2.1.0"}]
+# expect: [{"EXPR$0":"Community","EXPR$1":"2.1.1"}]
 ```
 
 Run any demo (re-runnable; each recreates its own fixture datasource):

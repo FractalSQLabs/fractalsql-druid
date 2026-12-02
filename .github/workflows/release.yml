@@ -69,6 +69,10 @@ jobs:
             echo "tag $GITHUB_REF_NAME does not match druid-extension/pom.xml ($want)"; bad=1
           fi
           chk() { grep -q "\"$want\"" "$1" || { echo "$1 does not carry $want"; bad=1; }; }
+          # Every file that carries the version must carry this one: a release that bumps the
+          # sources and not the scripts, or the guides, breaks the build in a way that reads
+          # like a product fault.
+          python3 tests/check_version_consistency.py . || bad=1
           chk mcp/src/main/java/com/fractalsqlabs/fractalsql/mcp/Main.java
           chk mcp/manifest.json
           chk service/jvm/src/main/java/com/fractalsqlabs/fractalsql/daemon/Dispatcher.java

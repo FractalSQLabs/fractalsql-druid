@@ -218,6 +218,28 @@ ties break on the row id.
 
 ---
 
+## What a call may cost
+
+Every call into the core is bounded, so a request cannot turn into an unbounded amount of work.
+A call that would exceed a bound is refused with an error *before* any of the work is done.
+Each bound has a ceiling above the default it starts at, and the host can raise a limit towards
+it: `FRACTALSQL_SEARCH_WORK_LIMIT`, `FRACTALSQL_SUBSET_WORK_LIMIT`,
+`FRACTALSQL_PERIODOGRAM_SAMPLES_LIMIT` and `FRACTALSQL_FINGERPRINT_WORK_LIMIT` each name the
+limit they raise. 0 restores the default, and a value the engine refuses leaves the default in
+place. They are read once, when the engine's process starts, and they are process-wide, so
+every client of that process shares them -- the SQL surface and the MCP alike. Set them in the
+`fractalsqld` daemon's environment, where the engine runs.
+
+| What is bounded | How it is counted | Bound | Ceiling |
+| --- | --- | --- | --- |
+| search work | `iterations` x `population_size` x `diffusion_factor` x `dim`, per search (about 30 ns a unit) | 2^31 units | 2^36 units |
+| subset work | `n_items` x `k`, per `fractal_optimize_subset` | 2^24 units | 2^28 units |
+| periodogram samples | series length, per `fractal_periodogram` | 2^20 samples | 2^22 samples |
+| fingerprint work | `n_bits` x `dim`, per `fractal_state_fingerprint` | 2^28 units | 2^32 units |
+
+Two bounds are on size rather than on work: a query may carry at most 4 MiB, and a corpus at
+most 256 MiB.
+
 ## `fractal_sfs_converge`
 **Sniper Mode (table-free convergence)**
 

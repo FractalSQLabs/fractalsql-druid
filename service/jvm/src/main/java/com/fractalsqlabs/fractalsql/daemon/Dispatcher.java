@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicReference;
 /** Runs one request: the control opcodes and the function calls. */
 final class Dispatcher {
 
-    static final String VERSION = "2.1.0";
+    static final String VERSION = "2.1.1";
 
     private final HandleTable handles = new HandleTable();
     private final IdempotencyCache cache = new IdempotencyCache();

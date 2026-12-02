@@ -247,6 +247,7 @@ PY"
 gate_03_jvm_selftest() {
   check "the settings table in the reasoning-setup guide names every configuration key" python3 -I tests/check_config_docs.py "$ROOT"
   check "every function call in the guides gives the arguments Druid accepts" python3 -I tests/check_doc_calls.py "$ROOT"
+  check "the version, in every file that carries it, agrees" python3 -I tests/check_version_consistency.py "$ROOT"
   check "server self-test (frames, HMAC vector, cache, config)" $NICE make -C service jvm-test
 }
 
@@ -743,6 +744,30 @@ gate_46_rename() {
     check "fractal_sfs_converge runs the convergence search and the old fractal_search is refused by name" \
       python3 service/tests/test_rename.py "$D/d.sock" "$D/hmac.key" service/protocol/functions.def
   else fail "the daemon did not start (rename)"; fi
+  daemon_stop
+}
+
+# 52 work_limits: the host can set a work limit, and the bound is process-wide
+# and read once at start-up, so every client of the daemon shares it.
+gate_52_work_limits() {
+  have python3 || { skip "52 work_limits (no python3 on PATH)"; return; }
+  daemon_conf "$D/lim.conf"
+  if daemon_start "$D/lim.conf"; then
+    check "the default limit allows the search" \
+      python3 service/tests/test_work_limits.py "$D/d.sock" "$D/hmac.key" accepted
+  else fail "the daemon did not start (work limits)"; fi
+  daemon_stop
+  # A lowered limit refuses the search before the work starts.
+  if daemon_start "$D/lim.conf" "FRACTALSQL_SEARCH_WORK_LIMIT=1"; then
+    check "a lowered limit refuses the search before the work starts" \
+      python3 service/tests/test_work_limits.py "$D/d.sock" "$D/hmac.key" refused
+  else fail "the daemon did not start (lowered limit)"; fi
+  daemon_stop
+  # A value the engine refuses leaves the default standing: the search still runs.
+  if daemon_start "$D/lim.conf" "FRACTALSQL_SEARCH_WORK_LIMIT=notanumber"; then
+    check "a limit the engine refuses leaves the default standing" \
+      python3 service/tests/test_work_limits.py "$D/d.sock" "$D/hmac.key" accepted
+  else fail "the daemon did not start (a limit the engine refuses)"; fi
   daemon_stop
 }
 
@@ -1317,6 +1342,7 @@ GATES=(
   "49 id_emission    the agents surface the row's own id, not a scan position                            ~1m"
   "50 mcp_socket_faults the MCP server while its socket calls fail or come back short, over HTTP and towards Druid   ~60s"
   "51 secured_cluster   basic security on: permissions on endpoints, functions, native queries and MCP; its own stack   ~4m"
+  "52 work_limits     the host's work limits: a limit it sets is in force from the start, and is process-wide   ~10s"
 )
 
 # ---------------------------------------------------------------------------------------------

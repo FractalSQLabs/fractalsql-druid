@@ -1,5 +1,5 @@
 Name:           fractalsql-druid
-Version:        %{?pkg_version}%{!?pkg_version:2.1.0}
+Version:        %{?pkg_version}%{!?pkg_version:2.1.1}
 Release:        1%{?dist}
 BuildArch:      noarch
 Summary:        FractalSQL for Apache Druid: the extension, fractalsqld and the MCP server

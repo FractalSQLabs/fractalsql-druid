@@ -80,13 +80,13 @@ installs it; see `--help`.
 The extension itself needs only the Java runtime Druid already has. Everything in a bundle is Java and scripts, so it
 does not depend on the distribution's C library.
 
-## Version table (v2.1.0)
+## Version table (v2.1.1)
 
 | Component | Version |
 | --- | --- |
-| FractalSQL for Druid extension (Community) | 2.1.0 (`SELECT fractal_version();`) |
+| FractalSQL for Druid extension (Community) | 2.1.1 (`SELECT fractal_version();`) |
 | Edition reported by `fractal_edition()` | `Community` |
-| `fractalsql-druid-mcp` | 2.1.0 (`fractalsql-druid-mcp --version`) |
+| `fractalsql-druid-mcp` | 2.1.1 (`fractalsql-druid-mcp --version`) |
 | FractalSQL core inside the extension and `fractalsqld`, and the reasoning provider | see `include/common/JAVA_VERSION` |
 | Druid | built against 38, tested on 37 and 38 |
 

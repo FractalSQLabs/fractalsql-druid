@@ -22,7 +22,6 @@ final class SearchFunctions {
     static final int MAX_CORPUS_BYTES = 256 * 1024 * 1024;
 
     /** The most work one search may ask for: iterations x population x diffusion x dimension. */
-    private static final long SEARCH_MAX_WORK = 1L << 31;
     private static final long RESULT_BYTES = 64 * 1024 * 1024;
 
     private SearchFunctions() {}
@@ -70,7 +69,7 @@ final class SearchFunctions {
 
     private static boolean tooMuch(int iterations, int population, int diffusion, int dim)
     {
-        return (long) iterations * population * diffusion * dim > SEARCH_MAX_WORK;
+        return (long) iterations * population * diffusion * dim > WorkLimits.SEARCH_WORK;
     }
 
     private static byte[] ascii(String s)
@@ -156,7 +155,7 @@ final class SearchFunctions {
             }
             if (tooMuch(iterations, population, diffusion, dim)) {
                 throw new Udf.Failed("fractalsql: fractal_sfs_converge: search too large (iterations x "
-                        + "population_size x diffusion_factor x dim exceeds " + SEARCH_MAX_WORK + ")");
+                        + "population_size x diffusion_factor x dim exceeds " + WorkLimits.SEARCH_WORK + ")");
             }
             final String core = "{\"iterations\":" + iterations + ",\"population_size\":" + population
                     + ",\"diffusion_factor\":" + diffusion + ",\"walk\":" + CFormat.general(walk, 6)
@@ -203,7 +202,7 @@ final class SearchFunctions {
             }
             if (tooMuch(iterations, population, diffusion, dim)) {
                 throw new Udf.Failed("fractalsql: fractal_sfs_converge_debug: search too large (iterations x "
-                        + "population_size x diffusion_factor x dim exceeds " + SEARCH_MAX_WORK + ")");
+                        + "population_size x diffusion_factor x dim exceeds " + WorkLimits.SEARCH_WORK + ")");
             }
             final String core = "{\"iterations\":" + iterations + ",\"population_size\":" + population
                     + ",\"diffusion_factor\":" + diffusion + ",\"walk\":0.5,\"no_corpus\":true,\"debug\":true"

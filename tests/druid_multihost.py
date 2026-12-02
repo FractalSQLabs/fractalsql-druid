@@ -158,7 +158,7 @@ check("broker B: a daemon-backed call returns NULL quickly, not a hang or a cras
 r = q(broker_b, "SELECT FRACTAL_REASON('hello', '{}')", timeout=90)
 check("broker B: FRACTAL_REASON returns NULL too", r is None, r)
 check("broker B: functions that need no daemon still work", q(broker_b, "SELECT FRACTAL_VECTOR_NORM('[3,4]')") == 5.0)
-check("broker B: the extension still reports its version", q(broker_b, "SELECT FRACTAL_VERSION()") == "2.1.0")
+check("broker B: the extension still reports its version", q(broker_b, "SELECT FRACTAL_VERSION()") == "2.1.1")
 check("broker A: unaffected, still embeds through its own daemon", embeds(broker_a))
 
 # 5. start it again: broker B recovers without a restart
