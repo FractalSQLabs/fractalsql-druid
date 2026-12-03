@@ -125,7 +125,7 @@ jobs:
           test -f "$b/fractalsqld/fractalsql-reasoning-http.jar.sig"
 
       - name: Upload bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: bundle-linux
           path: dist/packages/*
@@ -134,7 +134,7 @@ jobs:
       - name: Upload the gate logs
         # Always, and even when the gates failed: what a failed gate wrote is what a fix needs.
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: gate-logs-linux
           path: |
@@ -196,7 +196,7 @@ jobs:
           "$b/install.sh" --dry-run --no-daemon --druid-home "$(mktemp -d)" >/dev/null 2>&1 || true
 
       - name: Upload bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: bundle-macos
           path: dist/packages/*
