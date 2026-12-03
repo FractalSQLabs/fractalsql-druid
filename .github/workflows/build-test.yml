@@ -41,7 +41,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Cache the Maven repository
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.m2/repository
           key: m2-${{ runner.os }}-${{ runner.arch }}-${{ env.FSQL_DRUID_VERSION || '38.0.0' }}-${{ hashFiles('druid-extension/pom.xml') }}
@@ -86,7 +86,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Cache the Maven repository
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.m2/repository
           key: m2-${{ runner.os }}-${{ runner.arch }}-${{ env.FSQL_DRUID_VERSION || '38.0.0' }}-${{ hashFiles('druid-extension/pom.xml') }}
@@ -119,7 +119,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Cache the Maven repository
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.m2/repository
           key: m2-${{ runner.os }}-${{ runner.arch }}-${{ env.FSQL_DRUID_VERSION || '38.0.0' }}-${{ hashFiles('druid-extension/pom.xml') }}
@@ -151,7 +151,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Cache the Maven repository
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.m2/repository
           key: m2-${{ runner.os }}-${{ runner.arch }}-${{ env.FSQL_DRUID_VERSION || '38.0.0' }}-${{ hashFiles('druid-extension/pom.xml') }}
@@ -185,7 +185,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Cache the Maven repository
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.m2/repository
           key: m2-${{ runner.os }}-${{ runner.arch }}-${{ env.FSQL_DRUID_VERSION || '38.0.0' }}-${{ hashFiles('druid-extension/pom.xml') }}
