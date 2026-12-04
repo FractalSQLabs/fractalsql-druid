@@ -44,7 +44,7 @@ jobs:
         # The gates build the extension, and Maven fetches the whole Druid dependency tree: a cold
         # repository is a few hundred megabytes, and Maven Central rate-limits a burst of them.
         # The key is the one the build-test jobs use, so the two share one repository.
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: /home/builder/.m2/repository
           key: m2-${{ runner.os }}-${{ runner.arch }}-${{ env.FSQL_DRUID_VERSION || '38.0.0' }}-${{ hashFiles('druid-extension/pom.xml') }}
@@ -155,7 +155,7 @@ jobs:
       - name: Cache the Maven repository
         # The gates build the extension, and Maven fetches the whole Druid dependency tree: a cold
         # repository is a few hundred megabytes, and Maven Central rate-limits a burst of them.
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.m2/repository
           key: m2-${{ runner.os }}-${{ runner.arch }}-${{ env.FSQL_DRUID_VERSION || '38.0.0' }}-${{ hashFiles('druid-extension/pom.xml') }}
@@ -213,7 +213,7 @@ jobs:
       - name: Cache the Maven repository
         # The gates build the extension, and Maven fetches the whole Druid dependency tree: a cold
         # repository is a few hundred megabytes, and Maven Central rate-limits a burst of them.
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.m2/repository
           key: m2-${{ runner.os }}-${{ runner.arch }}-${{ env.FSQL_DRUID_VERSION || '38.0.0' }}-${{ hashFiles('druid-extension/pom.xml') }}
@@ -238,7 +238,7 @@ jobs:
 
       - name: Cache the Maven repository
         # The upload runs Maven, and Maven fetches the deploy plugin and its dependencies.
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.m2/repository
           key: m2-${{ runner.os }}-${{ runner.arch }}-${{ env.FSQL_DRUID_VERSION || '38.0.0' }}-${{ hashFiles('druid-extension/pom.xml') }}
