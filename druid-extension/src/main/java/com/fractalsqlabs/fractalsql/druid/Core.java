@@ -41,6 +41,13 @@ final class Core {
     private static final int MAX_BARS = 16;
     private static final int MAX_CHANGE_POINTS = 64;
 
+    static {
+        // The work limits are read once, here, and the engine is told them: every client of this
+        // broker shares them, and the bound the extension checks and the bound the engine checks
+        // are one number.
+        WorkLimits.apply();
+    }
+
     private Core() {
     }
 
@@ -556,14 +563,15 @@ final class Core {
 
     /*
      * The width of a state fingerprint comes straight from a SQL argument and sizes an array, so it is bounded: 1 MiB
-     * bits at most and within 2^28 bits times the dimension. Zero means 64; 0 is returned for a width to refuse.
+     * bits at most and within the fingerprint work limit times the dimension. Zero means 64; 0 is returned for a width
+     * to refuse.
      */
     private static int fingerprintBits(double requested, int dim) {
         if (!(requested >= 0.0 && requested <= 1048576.0) || dim <= 0) {
             return 0;
         }
         final int bits = (int) requested == 0 ? 64 : (int) requested;
-        return bits > (1 << 28) / dim ? 0 : bits;
+        return bits > WorkLimits.fingerprintWork() / dim ? 0 : bits;
     }
 
     private static byte[] fingerprint(double[] state, int bits, double seed) {

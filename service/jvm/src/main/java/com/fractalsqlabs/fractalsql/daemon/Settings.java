@@ -36,6 +36,11 @@ record Settings(
         String ledgerPath,
         String ledgerKey,
         boolean requireSignature,
+        String searchWorkLimit,
+        String subsetWorkLimit,
+        String periodogramSamplesLimit,
+        String fingerprintWorkLimit,
+        String geometryWorkLimit,
         long generation) {
 
     private static final Settings BOOT = fromEnvironment(System.getenv());
@@ -102,6 +107,11 @@ record Settings(
                 set(env, "FRACTALSQL_ENTERPRISE_LEDGER_PATH"),
                 set(env, "FRACTALSQL_ENTERPRISE_LEDGER_KEY"),
                 signature == null || signature.isEmpty() || signature.charAt(0) != '0',
+                set(env, "FRACTALSQL_SEARCH_WORK_LIMIT"),
+                set(env, "FRACTALSQL_SUBSET_WORK_LIMIT"),
+                set(env, "FRACTALSQL_PERIODOGRAM_SAMPLES_LIMIT"),
+                set(env, "FRACTALSQL_FINGERPRINT_WORK_LIMIT"),
+                set(env, "FRACTALSQL_GEOMETRY_WORK_LIMIT"),
                 0);
     }
 
@@ -135,6 +145,11 @@ record Settings(
                 pick(c, DaemonConfig.P_ENT_LEDGER_PATH, c.enterpriseLedgerPath, env.ledgerPath),
                 pick(c, DaemonConfig.P_ENT_LEDGER_KEY, c.enterpriseLedgerKey, env.ledgerKey),
                 pick(c, DaemonConfig.P_ENT_REQUIRE_SIG, c.enterpriseRequireSignature, env.requireSignature),
+                pick(c, DaemonConfig.P_SEARCH_WORK, c.searchWorkLimit, env.searchWorkLimit),
+                pick(c, DaemonConfig.P_SUBSET_WORK, c.subsetWorkLimit, env.subsetWorkLimit),
+                pick(c, DaemonConfig.P_PERIODOGRAM_SAMPLES, c.periodogramSamplesLimit, env.periodogramSamplesLimit),
+                pick(c, DaemonConfig.P_FINGERPRINT_WORK, c.fingerprintWorkLimit, env.fingerprintWorkLimit),
+                pick(c, DaemonConfig.P_GEOMETRY_WORK, c.geometryWorkLimit, env.geometryWorkLimit),
                 current.generation + 1);
     }
 
@@ -165,6 +180,11 @@ record Settings(
             case ENTERPRISE_LEDGER_PATH -> ledgerPath;
             case ENTERPRISE_LEDGER_KEY -> ledgerKey;
             case ENTERPRISE_REQUIRE_SIGNATURE -> flag(requireSignature);
+            case SEARCH_WORK_LIMIT -> searchWorkLimit;
+            case SUBSET_WORK_LIMIT -> subsetWorkLimit;
+            case PERIODOGRAM_SAMPLES_LIMIT -> periodogramSamplesLimit;
+            case FINGERPRINT_WORK_LIMIT -> fingerprintWorkLimit;
+            case GEOMETRY_WORK_LIMIT -> geometryWorkLimit;
         };
     }
 }

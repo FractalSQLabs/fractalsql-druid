@@ -69,7 +69,7 @@ final class SearchFunctions {
 
     private static boolean tooMuch(int iterations, int population, int diffusion, int dim)
     {
-        return (long) iterations * population * diffusion * dim > WorkLimits.SEARCH_WORK;
+        return (long) iterations * population * diffusion * dim > WorkLimits.searchWork();
     }
 
     private static byte[] ascii(String s)
@@ -155,7 +155,7 @@ final class SearchFunctions {
             }
             if (tooMuch(iterations, population, diffusion, dim)) {
                 throw new Udf.Failed("fractalsql: fractal_sfs_converge: search too large (iterations x "
-                        + "population_size x diffusion_factor x dim exceeds " + WorkLimits.SEARCH_WORK + ")");
+                        + "population_size x diffusion_factor x dim exceeds " + WorkLimits.searchWork() + ")");
             }
             final String core = "{\"iterations\":" + iterations + ",\"population_size\":" + population
                     + ",\"diffusion_factor\":" + diffusion + ",\"walk\":" + CFormat.general(walk, 6)
@@ -202,7 +202,7 @@ final class SearchFunctions {
             }
             if (tooMuch(iterations, population, diffusion, dim)) {
                 throw new Udf.Failed("fractalsql: fractal_sfs_converge_debug: search too large (iterations x "
-                        + "population_size x diffusion_factor x dim exceeds " + WorkLimits.SEARCH_WORK + ")");
+                        + "population_size x diffusion_factor x dim exceeds " + WorkLimits.searchWork() + ")");
             }
             final String core = "{\"iterations\":" + iterations + ",\"population_size\":" + population
                     + ",\"diffusion_factor\":" + diffusion + ",\"walk\":0.5,\"no_corpus\":true,\"debug\":true"
@@ -241,6 +241,10 @@ final class SearchFunctions {
             final long session = params.unsigned("session_id", 0);
             if (!inRange(iterations, population, diffusion)) {
                 throw new Udf.Failed(outOfRange("fractal_search_explore", iterations, population, diffusion));
+            }
+            if (tooMuch(iterations, population, diffusion, dim)) {
+                throw new Udf.Failed("fractalsql: fractal_search_explore: search too large (iterations x "
+                        + "population_size x diffusion_factor x dim exceeds " + WorkLimits.searchWork() + ")");
             }
             final String core = "{\"iterations\":" + iterations + ",\"population_size\":" + population
                     + ",\"diffusion_factor\":" + diffusion + ",\"walk\":" + CFormat.general(walk, 6)

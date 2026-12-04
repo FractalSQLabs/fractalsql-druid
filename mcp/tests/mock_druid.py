@@ -79,7 +79,7 @@ class H(BaseHTTPRequestHandler):
         if q.strip().upper() == "SELECT 1":
             return [[1]]
         if "FRACTAL_VERSION" in q.upper():
-            return [["2.1.1"]]
+            return [["2.1.2"]]
         if req.get("header"):
             return [["c1", "c2"], [1, "a"]]
         n = rotate()

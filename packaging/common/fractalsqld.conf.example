@@ -18,6 +18,17 @@ allowed_uids  = 1000
 #embed_url        = https://api.openai.com/v1/embeddings
 #embed_model      = text-embedding-3-small
 
+# The work one call may do. The default suits a shared server; raise a limit towards the ceiling
+# when a legitimate job needs more. 0 restores the default, and a value past the ceiling is
+# refused by name. These bound the whole process, so a session cannot change them: set them here
+# and run `fsqlctl reload`. Each has an environment variable of the same name
+# (FRACTALSQL_SEARCH_WORK_LIMIT and its siblings), which is the boot default; a key here wins.
+#search_work_limit = 2147483648
+#subset_work_limit = 16777216
+#periodogram_samples_limit = 1048576
+#fingerprint_work_limit = 268435456
+#geometry_work_limit = 4194304
+
 # The enterprise tier (licensed): the library and the chain file.
 #enterprise_lib         = /usr/lib/fractalsql-druid/fractalsqld/enterprise/libfractalsql-enterprise-sovereign-java.jar
 #enterprise_ledger_path = /var/lib/fractalsql/fractalsql_ledger.dat

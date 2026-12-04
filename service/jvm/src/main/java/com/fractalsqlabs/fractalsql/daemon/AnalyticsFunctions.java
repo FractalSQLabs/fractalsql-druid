@@ -32,7 +32,7 @@ import java.util.Arrays;
 /** The stateless functions: series, geometry, optimisation, and the two informational ones. */
 final class AnalyticsFunctions {
 
-    private static final String VERSION = "2.1.1";
+    private static final String VERSION = "2.1.2";
     private static final int MAX_ASSETS = 8192;
     /** A fingerprint is reported as up to four characters a byte, inside a 16 MiB document. */
     private static final long FINGERPRINT_MAX_BITS = (16L * 1024 * 1024 - 4) / 4 * 8;
@@ -224,7 +224,7 @@ final class AnalyticsFunctions {
             final long maxPeaks = row.integer(1);
             require(maxPeaks > 0);
             final double[] series = Parse.vector(row.bytes(0));
-            require(series.length <= WorkLimits.PERIODOGRAM_SAMPLES);
+            require(series.length <= WorkLimits.periodogramSamples());
             final Periodogram p = Core.periodogram(series, capacity(maxPeaks, series.length / 2));
             final StringBuilder out = new StringBuilder("{\"freqs\":[");
             numbers(out, p.frequencies());
@@ -279,7 +279,7 @@ final class AnalyticsFunctions {
             final double seed = row.real(2);
             require(bits > 0 && bits <= FINGERPRINT_MAX_BITS);
             final double[] v = Parse.vector(row.bytes(0));
-            require(bits <= WorkLimits.FINGERPRINT_WORK / v.length);
+            require(bits <= WorkLimits.fingerprintWork() / v.length);
             final byte[] print = Core.stateFingerprint(v, (int) bits, seed);
             final StringBuilder out = new StringBuilder(print.length * 4 + 4).append('[');
             for (int i = 0; i < print.length; i++) {
@@ -455,7 +455,7 @@ final class AnalyticsFunctions {
                 require(upper.length == values.length);
             }
             require(k <= values.length);
-            require(values.length * k <= WorkLimits.SUBSET_WORK);
+            require(values.length * k <= WorkLimits.subsetWork());
             final long seed = ParamsJson.of(row.bytes(3)).unsigned("seed", 0);
             // The engine minimises, so the value to be maximised is negated, and negated back in the answer.
             final Allocation best = Core.optimizeSubset(weights -> {

@@ -34,7 +34,29 @@ public class FractalSqlDaemon {
     /** Whether the daemon is reachable. */
     public boolean available()
     {
+        recordLimits();
         return client.available();
+    }
+
+    /**
+     * Writes the record of the work limits this broker was loaded with, once the daemon can
+     * be reached. The broker applies the limits when it loads, which is before the daemon may
+     * be up, so the record waits here. A daemon without the enterprise tier keeps nothing, and
+     * the broker's own log is then the trail.
+     */
+    private void recordLimits()
+    {
+        final String record = WorkLimits.nextRecord();
+        if (record == null) {
+            return;
+        }
+        try {
+            client.call("fractal_audit_log", "work_limit", record);
+            WorkLimits.recorded();
+        } catch (Exception e) {
+            // The daemon keeps nothing without the enterprise tier, and the record is not
+            // worth failing a call over: it waits for the next one.
+        }
     }
 
     /** The daemon client. */

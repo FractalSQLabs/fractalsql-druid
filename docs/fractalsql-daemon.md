@@ -46,6 +46,18 @@ One `key = value` per line, `#` for comments. `socket_path` and
 | `max_connections` | no | `64` | Concurrent client connections (the extension in each Druid process, `fsqlctl`, or both). |
 | `idle_timeout_secs` | no | `300` | A connection idle this long is closed. |
 | `allowed_uids` | no | the daemon's own uid | Comma-separated list of up to 16 numeric uids allowed to connect, checked against the identity the operating system reports for the socket peer. Set this to the uid Druid runs as. |
+| `search_work_limit` | no | `2147483648` | The work one search may do: `iterations` x `population_size` x `diffusion_factor` x `dim`. 0 restores the default; a value past the ceiling is refused by name. |
+| `subset_work_limit` | no | `16777216` | The work one subset optimisation may do: `n_items` x `k`. |
+| `periodogram_samples_limit` | no | `1048576` | The series length one periodogram may take. |
+| `fingerprint_work_limit` | no | `268435456` | The work one fingerprint may do: `n_bits` x `dim`. |
+| `geometry_work_limit` | no | `4194304` | The work one point-cloud estimate may do: `n_points` x `dim`. |
+
+The work limits bound the whole process, so a session cannot change them: the
+host sets them, and `fsqlctl reload` puts a new value in force. A change is
+recorded in the audit ledger where the deployment has one, and in the daemon's
+log always. The environment variable of each limit
+(`FRACTALSQL_SEARCH_WORK_LIMIT` and its siblings) is the boot default; a key in
+the file wins over it.
 
 ### Provider keys
 
@@ -259,6 +271,9 @@ a second as the collector the JVM picks by itself; name another one in
 - **Linux**: `packaging/common/fractalsqld.service` (installed by the
   `.deb`/`.rpm`). `systemctl status|restart fractalsqld`; logs via
   `journalctl -u fractalsqld`. `Restart=on-failure` is already set.
+  The unit reads `/etc/fractalsql/fractalsqld.env` at start-up, which is
+  where a packaged install sets the work limits; the file names each limit,
+  its default and its ceiling.
 - **macOS**: the bundle's `install.sh` installs the files and writes the
   configuration but starts nothing. Run `fractalsqld -c <config>` under
   `launchd` (or any supervisor) with `KeepAlive` set, so it restarts on a

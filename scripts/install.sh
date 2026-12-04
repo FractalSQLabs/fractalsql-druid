@@ -119,6 +119,11 @@ cat <<EOF
 
    On Linux, conf/fractalsqld.service in the bundle is a ready systemd unit.
 
+   The work the daemon allows is bounded; a host can raise a limit in the daemon's environment
+   (FRACTALSQL_SEARCH_WORK_LIMIT and its siblings). A packaged install sets them in
+   /etc/fractalsql/fractalsqld.env; a bundle install sets them in the environment the daemon is
+   started from. See docs/api-discovery.md, "What a call may cost".
+
 4. Check it: curl http://<broker>:8082/fractalsql/health
 EOF
 fi

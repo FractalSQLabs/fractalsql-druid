@@ -4,6 +4,7 @@
  */
 package com.fractalsqlabs.fractalsql.daemon;
 
+import com.fractalsqlabs.fractalsql.core.Limit;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -47,6 +48,11 @@ final class DaemonConfig {
     static final int P_ENT_LEDGER_PATH = 1 << 15;
     static final int P_ENT_LEDGER_KEY = 1 << 16;
     static final int P_ENT_REQUIRE_SIG = 1 << 17;
+    static final int P_SEARCH_WORK = 1 << 18;
+    static final int P_SUBSET_WORK = 1 << 19;
+    static final int P_PERIODOGRAM_SAMPLES = 1 << 20;
+    static final int P_FINGERPRINT_WORK = 1 << 21;
+    static final int P_GEOMETRY_WORK = 1 << 22;
 
     String socketPath = "";
     String keyPath = "";
@@ -75,6 +81,11 @@ final class DaemonConfig {
     String enterpriseLedgerPath = "";
     String enterpriseLedgerKey = "";
     boolean enterpriseRequireSignature;
+    String searchWorkLimit = "";
+    String subsetWorkLimit = "";
+    String periodogramSamplesLimit = "";
+    String fingerprintWorkLimit = "";
+    String geometryWorkLimit = "";
 
     /** Thrown for a config that cannot be used. */
     static final class ConfigException extends Exception {
@@ -87,6 +98,26 @@ final class DaemonConfig {
     }
 
     /** The widest value each string key may hold. A longer value fails the parse. */
+    /**
+     * A work limit as the file spells it: a whole number, 0 for the default, and never past the
+     * ceiling the engine allows. A value outside that is refused by name, so the host hears about
+     * it rather than about a limit that quietly did not move.
+     */
+    private static String bounded(String key, String value, Limit limit) throws ConfigException
+    {
+        final String v = value.strip();
+        final long n;
+        try {
+            n = Long.parseLong(v);
+        } catch (NumberFormatException e) {
+            throw new ConfigException("config: " + key + ": not a whole number: '" + v + "'");
+        }
+        if (n < 0 || Long.compareUnsigned(n, limit.ceiling()) > 0) {
+            throw new ConfigException("config: " + key + ": must be 0.." + limit.ceiling());
+        }
+        return v;
+    }
+
     private static String limited(String key, String value, int cap) throws ConfigException
     {
         if (value.getBytes(StandardCharsets.UTF_8).length >= cap) {
@@ -253,6 +284,11 @@ final class DaemonConfig {
             case "enterprise_ledger_path" -> { enterpriseLedgerPath = limited(k, v, 1024); present |= P_ENT_LEDGER_PATH; }
             case "enterprise_ledger_key" -> { enterpriseLedgerKey = limited(k, v, 1024); present |= P_ENT_LEDGER_KEY; }
             case "enterprise_require_signature" -> { enterpriseRequireSignature = truthy(v.strip()); present |= P_ENT_REQUIRE_SIG; }
+            case "search_work_limit" -> { searchWorkLimit = bounded(k, v, Limit.SEARCH_WORK); present |= P_SEARCH_WORK; }
+            case "subset_work_limit" -> { subsetWorkLimit = bounded(k, v, Limit.SUBSET_WORK); present |= P_SUBSET_WORK; }
+            case "periodogram_samples_limit" -> { periodogramSamplesLimit = bounded(k, v, Limit.PERIODOGRAM_SAMPLES); present |= P_PERIODOGRAM_SAMPLES; }
+            case "fingerprint_work_limit" -> { fingerprintWorkLimit = bounded(k, v, Limit.FINGERPRINT_WORK); present |= P_FINGERPRINT_WORK; }
+            case "geometry_work_limit" -> { geometryWorkLimit = bounded(k, v, Limit.GEOMETRY_WORK); present |= P_GEOMETRY_WORK; }
             default -> Log.warn("config: unknown key '" + k + "' ignored");
         }
     }

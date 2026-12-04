@@ -224,11 +224,25 @@ Every call into the core is bounded, so a request cannot turn into an unbounded 
 A call that would exceed a bound is refused with an error *before* any of the work is done.
 Each bound has a ceiling above the default it starts at, and the host can raise a limit towards
 it: `FRACTALSQL_SEARCH_WORK_LIMIT`, `FRACTALSQL_SUBSET_WORK_LIMIT`,
-`FRACTALSQL_PERIODOGRAM_SAMPLES_LIMIT` and `FRACTALSQL_FINGERPRINT_WORK_LIMIT` each name the
-limit they raise. 0 restores the default, and a value the engine refuses leaves the default in
-place. They are read once, when the engine's process starts, and they are process-wide, so
-every client of that process shares them -- the SQL surface and the MCP alike. Set them in the
-`fractalsqld` daemon's environment, where the engine runs.
+`FRACTALSQL_PERIODOGRAM_SAMPLES_LIMIT`, `FRACTALSQL_FINGERPRINT_WORK_LIMIT` and
+`FRACTALSQL_GEOMETRY_WORK_LIMIT` each name the limit they raise. 0 restores the default, and a
+value the engine refuses leaves the default in place. They are read once, when the engine's
+process starts, and they are process-wide, so every client of that process shares them.
+
+Set them in the environment of the process the engine runs in. The daemon runs the engine in
+the `fractalsqld` process, so the daemon's clients -- `fsqlctl`, and anything else that speaks
+the daemon's protocol -- share the daemon's environment. The SQL surface and the MCP run the
+engine inside the Druid broker, so they share the broker's environment, and a limit set in the
+daemon's environment does not bound them.
+
+A packaged install sets the daemon's limits in `/etc/fractalsql/fractalsqld.env`, which the
+service reads at start-up; the file names each limit, its default and its ceiling. The daemon
+also takes them as keys of `fractalsqld.conf` (`search_work_limit` and its siblings), which
+`fsqlctl reload` puts in force without a restart; a key there wins over the environment
+variable of the same limit. A session cannot change any of them: they bound the whole process.
+
+A limit that is not the default is recorded in the audit ledger where the deployment has one,
+and in the daemon's log always, so a change is attributable.
 
 | What is bounded | How it is counted | Bound | Ceiling |
 | --- | --- | --- | --- |
@@ -236,9 +250,16 @@ every client of that process shares them -- the SQL surface and the MCP alike. S
 | subset work | `n_items` x `k`, per `fractal_optimize_subset` | 2^24 units | 2^28 units |
 | periodogram samples | series length, per `fractal_periodogram` | 2^20 samples | 2^22 samples |
 | fingerprint work | `n_bits` x `dim`, per `fractal_state_fingerprint` | 2^28 units | 2^32 units |
+| geometry work | `n_points` x `dim`, per `fractal_dimension_boxcount` and `fractal_morphological_complexity` (under a microsecond a unit) | 2^22 units | 2^28 units |
 
-Two bounds are on size rather than on work: a query may carry at most 4 MiB, and a corpus at
-most 256 MiB.
+The search work limit counts the search's own tuning: that is the part of a
+search whose cost the size of the request does not bound. The corpus a search
+scans costs in proportion to the corpus, which the row and size limits bound.
+
+Some bounds are fixed outright. A parsed vector holds at most 2^20 elements, so a series
+longer than that is refused before any of it is read. The spectrogram takes at most 512
+samples a frame and 4096 frames. The portfolio optimizers bound `n_assets` at 8192, and the
+state fingerprint takes at most 4 MiB of fingerprint.
 
 ## `fractal_sfs_converge`
 **Sniper Mode (table-free convergence)**

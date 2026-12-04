@@ -44,7 +44,7 @@ Inside a bundle (`fractalsql-druid-<version>/`):
 | `fractalsqld/` | The service (`fractalsqld.jar`), the engine it runs on (`libfractalsql-community-sovereign-java.jar`), and the optional reasoning provider (`fractalsql-reasoning-http.jar`) with its detached `.sig`. The provider loads only with its `.sig` beside it. The engine carries no signature: every build checks it against `include/common/.artifacts.sha256`. |
 | `bin/` | `fractalsqld` (launcher), `fsqlctl`, `fractalsql-druid-mcp` and its two lock files, and the ledger tools `fractalsql-ledger-collect` and `fractalsql-ledger-check`. |
 | `mcp/` | The MCP server's manifest, `README.md` and `RUN.txt` (how to start it). |
-| `conf/` | `fractalsqld.conf.example` and the systemd unit. |
+| `conf/` | `fractalsqld.conf.example`, `fractalsqld.env.example` and the systemd unit. |
 | `docs/` | The documentation. |
 | `install.sh` | Installs the bundle (below). |
 | `LICENSE`, `THIRD-PARTY-NOTICES.md` | This project's licence (Apache-2.0) and the third-party notices. |
@@ -60,6 +60,10 @@ Every package puts them there.
 started with `systemctl enable --now fractalsqld`. The signing key at `/etc/fractalsql/hmac.key` is created on
 install if it does not exist, readable by the `fractalsql` group only. The user that runs Druid must be in that
 group (to read the key) and listed in `allowed_uids` in the configuration (to connect).
+
+The work limits the daemon enforces are set in `/etc/fractalsql/fractalsqld.env`, which the unit reads at start-up
+(the file is optional, and the package installs it with every limit commented out). The file names each limit, its
+default and its ceiling; see `docs/api-discovery.md`, "What a call may cost", for what each one bounds.
 
 **Bundle.** Unpack it and run `./install.sh --druid-home /opt/druid`. It copies the extension into that Druid, puts
 the daemon, `fsqlctl` and the MCP server under a prefix, writes the configuration and a random signing key unless
@@ -80,13 +84,13 @@ installs it; see `--help`.
 The extension itself needs only the Java runtime Druid already has. Everything in a bundle is Java and scripts, so it
 does not depend on the distribution's C library.
 
-## Version table (v2.1.1)
+## Version table (v2.1.2)
 
 | Component | Version |
 | --- | --- |
-| FractalSQL for Druid extension (Community) | 2.1.1 (`SELECT fractal_version();`) |
+| FractalSQL for Druid extension (Community) | 2.1.2 (`SELECT fractal_version();`) |
 | Edition reported by `fractal_edition()` | `Community` |
-| `fractalsql-druid-mcp` | 2.1.1 (`fractalsql-druid-mcp --version`) |
+| `fractalsql-druid-mcp` | 2.1.2 (`fractalsql-druid-mcp --version`) |
 | FractalSQL core inside the extension and `fractalsqld`, and the reasoning provider | see `include/common/JAVA_VERSION` |
 | Druid | built against 38, tested on 37 and 38 |
 

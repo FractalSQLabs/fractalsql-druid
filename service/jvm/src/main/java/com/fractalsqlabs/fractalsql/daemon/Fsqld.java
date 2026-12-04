@@ -60,6 +60,11 @@ public final class Fsqld {
             System.err.println("fractalsqld: could not apply the provider settings");
             return 1;
         }
+        // The work limits are in force from here, and the engine is told them: every client of
+        // this process shares them, and the bound the daemon checks and the bound the engine
+        // checks are one number. A reload may move them.
+        WorkLimits.apply(Settings.current());
+        Log.info("work limits in force: " + WorkLimits.describe());
 
         final AtomicReference<DaemonConfig> published = new AtomicReference<>(cfg);
         final Dispatcher dispatcher = new Dispatcher(published, path);

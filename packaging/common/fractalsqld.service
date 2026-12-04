@@ -11,6 +11,9 @@ StateDirectory=fractalsql
 # The daemon's heap (default 1g) and extra JVM options. Change them with: systemctl edit fractalsqld
 #Environment=FSQLD_HEAP=2g
 #Environment=FSQLD_JAVA_OPTS=
+# The work limits, and anything else the daemon reads from its environment. The file is
+# optional; see /etc/fractalsql/fractalsqld.env for the work limits and what they mean.
+EnvironmentFile=-/etc/fractalsql/fractalsqld.env
 ExecStart=/usr/bin/fractalsqld -c /etc/fractalsql/fractalsqld.conf
 Restart=on-failure
 RestartSec=2

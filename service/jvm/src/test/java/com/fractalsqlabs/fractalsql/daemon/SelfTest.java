@@ -188,6 +188,42 @@ public final class SelfTest {
             check("booleans read like the environment", !c.reasoningAllowPlaintext && c.t2sUseReview);
             check("integers are read", c.t2sMaxAttempts == 3);
 
+            Files.writeString(conf, String.join("\n",
+                    "socket_path = " + dir.resolve("s.sock"),
+                    "hmac_key_file = " + key,
+                    "search_work_limit = 4294967296",
+                    "subset_work_limit = 0",
+                    ""));
+            final DaemonConfig limits = DaemonConfig.load(conf);
+            check("a work limit is read", limits.searchWorkLimit.equals("4294967296")
+                    && (limits.present & DaemonConfig.P_SEARCH_WORK) != 0);
+            check("a limit set to zero is still in the file, and one left out has no bit",
+                    (limits.present & DaemonConfig.P_SUBSET_WORK) != 0
+                            && (limits.present & DaemonConfig.P_GEOMETRY_WORK) == 0);
+
+            Files.writeString(conf, "socket_path = " + dir.resolve("s.sock") + "\nhmac_key_file = " + key
+                    + "\nsearch_work_limit = 99999999999999\n");
+            boolean pastCeiling = false;
+            try {
+                DaemonConfig.load(conf);
+            } catch (DaemonConfig.ConfigException e) {
+                pastCeiling = e.getMessage().contains("search_work_limit");
+            }
+            check("a limit past the ceiling is refused by name", pastCeiling);
+
+            Files.writeString(conf, "socket_path = " + dir.resolve("s.sock") + "\nhmac_key_file = " + key
+                    + "\nsearch_work_limit = abc\n");
+            boolean notANumber = false;
+            try {
+                DaemonConfig.load(conf);
+            } catch (DaemonConfig.ConfigException e) {
+                notANumber = e.getMessage().contains("search_work_limit");
+            }
+            check("a limit that is not a whole number is refused by name", notANumber);
+
+            check("a session cannot change a work limit",
+                    !ConfigKeys.SEARCH_WORK_LIMIT.session && !ConfigKeys.FINGERPRINT_WORK_LIMIT.session);
+
             Files.writeString(conf, "socket_path = " + dir.resolve("s.sock") + "\nhmac_key_file = " + key
                     + "\nmax_connections = 8x\n\tidle_timeout_secs\t=\t5s\nreasoning_model = m\t\n"
                     + "reasoning_allow_plaintext = off\t\n");

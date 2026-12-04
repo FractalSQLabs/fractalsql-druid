@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicReference;
 /** Runs one request: the control opcodes and the function calls. */
 final class Dispatcher {
 
-    static final String VERSION = "2.1.1";
+    static final String VERSION = "2.1.2";
 
     private final HandleTable handles = new HandleTable();
     private final IdempotencyCache cache = new IdempotencyCache();
@@ -377,6 +377,7 @@ final class Dispatcher {
             return text(Protocol.ERR_ARGS, "reload failed: applying provider settings (see the daemon log)");
         }
         config.set(next);
+        WorkLimits.apply(Settings.current());
         Log.info("reload: configuration reloaded (max_connections=" + next.maxConnections
                 + ", idle_timeout_secs=" + next.idleTimeoutSecs + ", allowed=" + next.allowedUids.size() + ")");
         return text(Protocol.OK, "reloaded");

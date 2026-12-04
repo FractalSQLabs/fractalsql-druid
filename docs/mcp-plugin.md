@@ -231,7 +231,7 @@ particular framework's wrapper around it.
 ### 4. The one-line sanity check
 
 Call `fractal_version` from your client and expect a real
-edition/version back (e.g. `Community|2.1.1`). On startup the server
+edition/version back (e.g. `Community|2.1.2`). On startup the server
 also compares `fractal_version()` against the release its tool
 surface was built against and **warns (never hard-fails)** on a
 mismatch; the documented SQL surface is stable across the compat

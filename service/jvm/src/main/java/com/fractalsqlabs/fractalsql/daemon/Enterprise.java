@@ -375,6 +375,8 @@ final class Enterprise {
     /** Appends a record to the decision audit chain, redacted as configured. */
     static void writeAudit(byte[] record) throws IOException
     {
+        // The configuration record goes first: it is the oldest thing to say.
+        WorkLimits.flush();
         LedgerFile.INSTANCE.writeEntry(2, AuditRedaction.apply(record));
     }
 

@@ -4,6 +4,8 @@
  */
 package com.fractalsqlabs.fractalsql.daemon;
 
+import com.fractalsqlabs.fractalsql.core.Limit;
+
 /**
  * The configuration keys of {@code fractalsqld.conf}: what each holds, whether a
  * session may override it for its own calls, whether it is a secret, and the
@@ -30,7 +32,14 @@ enum ConfigKeys {
     ENTERPRISE_LIB("enterprise_lib", Type.PATH),
     ENTERPRISE_LEDGER_PATH("enterprise_ledger_path", Type.PATH),
     ENTERPRISE_LEDGER_KEY("enterprise_ledger_key", Type.STRING, Flag.SECRET),
-    ENTERPRISE_REQUIRE_SIGNATURE("enterprise_require_signature", Type.BOOL);
+    ENTERPRISE_REQUIRE_SIGNATURE("enterprise_require_signature", Type.BOOL),
+    /* The work a call may do. These bound the whole process, so a session
+       cannot change them: only the host can, in this file. */
+    SEARCH_WORK_LIMIT("search_work_limit", Type.INT, 0, Limit.SEARCH_WORK.ceiling()),
+    SUBSET_WORK_LIMIT("subset_work_limit", Type.INT, 0, Limit.SUBSET_WORK.ceiling()),
+    PERIODOGRAM_SAMPLES_LIMIT("periodogram_samples_limit", Type.INT, 0, Limit.PERIODOGRAM_SAMPLES.ceiling()),
+    FINGERPRINT_WORK_LIMIT("fingerprint_work_limit", Type.INT, 0, Limit.FINGERPRINT_WORK.ceiling()),
+    GEOMETRY_WORK_LIMIT("geometry_work_limit", Type.INT, 0, Limit.GEOMETRY_WORK.ceiling());
 
     /** The provider tiers an override applies to. */
     static final class Tier {
@@ -78,6 +87,12 @@ enum ConfigKeys {
     ConfigKeys(String key, Type type, String setting, int tiers)
     {
         this(key, type, 0, 0, true, false, setting, tiers);
+    }
+
+    /** A key the daemon reads itself: no session may change it, and it has no provider setting. */
+    ConfigKeys(String key, Type type, long min, long max)
+    {
+        this(key, type, min, max, false, false, null, 0);
     }
 
     ConfigKeys(String key, long min, long max, String setting, int tiers)

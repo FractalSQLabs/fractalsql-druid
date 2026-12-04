@@ -769,6 +769,72 @@ gate_52_work_limits() {
       python3 service/tests/test_work_limits.py "$D/d.sock" "$D/hmac.key" accepted
   else fail "the daemon did not start (a limit the engine refuses)"; fi
   daemon_stop
+  # A raised limit lets through work the default would refuse.
+  if daemon_start "$D/lim.conf"; then
+    check "the default limit refuses the fingerprint" \
+      python3 service/tests/test_work_limits.py "$D/d.sock" "$D/hmac.key" refused fingerprint
+  else fail "the daemon did not start (work limits)"; fi
+  daemon_stop
+  if daemon_start "$D/lim.conf" "FRACTALSQL_FINGERPRINT_WORK_LIMIT=1073741824"; then
+    check "a raised limit allows the fingerprint" \
+      python3 service/tests/test_work_limits.py "$D/d.sock" "$D/hmac.key" accepted fingerprint
+  else fail "the daemon did not start (raised limit)"; fi
+  daemon_stop
+  # A limit in the configuration file is in force, and a reload puts a new one in force.
+  daemon_conf "$D/lim.conf" "fingerprint_work_limit = 1073741824"
+  if daemon_start "$D/lim.conf"; then
+    check "a limit in the configuration file allows the fingerprint" \
+      python3 service/tests/test_work_limits.py "$D/d.sock" "$D/hmac.key" accepted fingerprint
+  else fail "the daemon did not start (a limit in the file)"; fi
+  daemon_stop
+  # A value the engine will not take is refused by name, and the daemon does not start.
+  daemon_conf "$D/lim.conf" "fingerprint_work_limit = 99999999999999"
+  if daemon_start "$D/lim.conf"; then
+    fail "a limit past the ceiling was accepted"
+    daemon_stop
+  else pass "a limit past the ceiling is refused by name"; fi
+  # A reload puts a new limit in force without a restart.
+  daemon_conf "$D/lim.conf"
+  if daemon_start "$D/lim.conf"; then
+    check "the default limit refuses the fingerprint before the reload" \
+      python3 service/tests/test_work_limits.py "$D/d.sock" "$D/hmac.key" refused fingerprint
+    echo "fingerprint_work_limit = 1073741824" >> "$D/lim.conf"
+    if "$FSQLCTL" -s "$D/d.sock" -k "$D/hmac.key" reload >/dev/null 2>&1; then
+      check "a reload puts a raised limit in force" \
+        python3 service/tests/test_work_limits.py "$D/d.sock" "$D/hmac.key" accepted fingerprint
+    else
+      fail "the reload failed"
+    fi
+  else fail "the daemon did not start (the reload)"; fi
+  daemon_stop
+}
+
+# 53 work_limit_record: the work limits in force are recorded in the daemon's audit chain, so a
+# change of a bound is attributable from the chain alone. One entry per limit whose value differs
+# from its default, naming the limit, the value, the default and the ceiling. The record waits for
+# the enterprise tier, which loads on first use, and goes in with the first audit entry.
+gate_53_work_limit_record() {
+  ent_resolve || return
+  local ledger="$D/ledger53.dat"
+  rm -f "$ledger" "$ledger.csv" "$ledger.head"
+  daemon_conf "$D/lim53.conf" "fingerprint_work_limit = 1073741824" \
+    "enterprise_lib = $ENT_USE" ${ENT_CONF:+"$ENT_CONF"} "enterprise_ledger_path = $ledger" "enterprise_ledger_key = gate53-key"
+  if ! daemon_start "$D/lim53.conf"; then fail "53 work_limit_record: the daemon did not start"; return; fi
+  # The first audit entry carries the limits in force: the configuration record is the oldest thing
+  # in the chain.
+  ctl call fractal_audit_log decision '{"a":1}' >/dev/null 2>&1
+  daemon_stop
+  if [ ! -f "$ledger" ]; then fail "53 work_limit_record: the daemon wrote no ledger"; return; fi
+  if grep -aFq '"type":"work_limit"' "$ledger"; then
+    pass "53 work_limit_record: the work limits in force are recorded in the audit chain"
+  else
+    fail "53 work_limit_record: the chain holds no work_limit record"
+  fi
+  if grep -aFq '"limit":"fingerprint_work","value":1073741824,"default":268435456,"ceiling":4294967296' "$ledger"; then
+    pass "53 work_limit_record: the record names the limit, the value, the default and the ceiling"
+  else
+    fail "53 work_limit_record: the record does not name the bounds"
+  fi
 }
 
 # 47 index: the native IVF index and the indexed search. The driver
@@ -1343,6 +1409,7 @@ GATES=(
   "50 mcp_socket_faults the MCP server while its socket calls fail or come back short, over HTTP and towards Druid   ~60s"
   "51 secured_cluster   basic security on: permissions on endpoints, functions, native queries and MCP; its own stack   ~4m"
   "52 work_limits     the host's work limits: a limit it sets is in force from the start, and is process-wide   ~10s"
+  "53 work_limit_record  the work limits in force are recorded in the daemon's audit chain   ~10s"
 )
 
 # ---------------------------------------------------------------------------------------------

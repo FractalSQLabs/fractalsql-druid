@@ -1,5 +1,5 @@
 Name:           fractalsql-druid
-Version:        %{?pkg_version}%{!?pkg_version:2.1.1}
+Version:        %{?pkg_version}%{!?pkg_version:2.1.2}
 Release:        1%{?dist}
 BuildArch:      noarch
 Summary:        FractalSQL for Apache Druid: the extension, fractalsqld and the MCP server
@@ -23,6 +23,7 @@ install -m 0755 $S/bin/fractalsqld $S/bin/fsqlctl $S/bin/fractalsql-druid-mcp %{
 install -m 0755 $S/bin/fractalsql-ledger-collect $S/bin/fractalsql-ledger-check %{buildroot}/usr/bin/
 install -m 0644 $S/bin/.mcp-schema-lock $S/bin/.mcp-safety-annotations-lock %{buildroot}/usr/bin/
 install -m 0640 $S/conf/fractalsqld.conf.example %{buildroot}/etc/fractalsql/fractalsqld.conf
+install -m 0644 $S/conf/fractalsqld.env.example %{buildroot}/etc/fractalsql/fractalsqld.env
 install -m 0644 $S/conf/fractalsqld.service %{buildroot}/usr/lib/systemd/system/
 install -m 0644 $S/docs/*.md %{buildroot}/usr/share/doc/fractalsql-druid/
 install -m 0644 $S/LICENSE $S/THIRD-PARTY-NOTICES.md %{buildroot}/usr/share/doc/fractalsql-druid/
@@ -54,6 +55,7 @@ if [ $1 -eq 0 ]; then systemctl stop fractalsqld >/dev/null 2>&1 || :; fi
 /usr/bin/.mcp-schema-lock
 /usr/bin/.mcp-safety-annotations-lock
 %config(noreplace) %attr(0640,root,fractalsql) /etc/fractalsql/fractalsqld.conf
+%config(noreplace) /etc/fractalsql/fractalsqld.env
 /usr/lib/systemd/system/fractalsqld.service
 %dir /usr/share/doc/fractalsql-druid
 %doc /usr/share/doc/fractalsql-druid/*.md
