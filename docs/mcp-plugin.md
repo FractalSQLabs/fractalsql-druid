@@ -231,7 +231,7 @@ particular framework's wrapper around it.
 ### 4. The one-line sanity check
 
 Call `fractal_version` from your client and expect a real
-edition/version back (e.g. `Community|2.1.2`). On startup the server
+edition/version back (e.g. `Community|2.1.3`). On startup the server
 also compares `fractal_version()` against the release its tool
 surface was built against and **warns (never hard-fails)** on a
 mismatch; the documented SQL surface is stable across the compat
@@ -457,7 +457,10 @@ plus a smaller per-client cap (2 by default) on shared HTTP
 deployments. A request beyond a cap queues or gets a clear "server
 busy" error, never silently dropped. Cancellation (`$/cancel`) aborts
 the in-flight statement and discards the cancelled call's eventual
-result, never delivered after the fact. Graceful shutdown on SIGTERM/
+result, never delivered after the fact. A cancel reaches only the call
+the cancelling client made: the in-flight calls are keyed by the client
+and the request id together, so two clients using the same request id do
+not interfere with each other. Graceful shutdown on SIGTERM/
 SIGINT stops new requests immediately, drains in flight (5s default),
 then closes the connection.
 

@@ -22,8 +22,7 @@ FractalSQL for Druid has three parts, and the packages carry all three:
 
 The file names carry no version, so `.../releases/latest/download/<name>` always points at the newest release;
 the version is inside the package. There is one file per platform, not per CPU: everything in a package is Java and
-scripts, so the same file runs on x86-64 and ARM64. (The names with `-amd64` or `-arm64` that earlier releases used are
-published alongside these for 2.1.0, as copies, and are dropped after that.)
+scripts, so the same file runs on x86-64 and ARM64.
 
 | Release asset | What it is |
 | --- | --- |
@@ -84,13 +83,13 @@ installs it; see `--help`.
 The extension itself needs only the Java runtime Druid already has. Everything in a bundle is Java and scripts, so it
 does not depend on the distribution's C library.
 
-## Version table (v2.1.2)
+## Version table (v2.1.3)
 
 | Component | Version |
 | --- | --- |
-| FractalSQL for Druid extension (Community) | 2.1.2 (`SELECT fractal_version();`) |
+| FractalSQL for Druid extension (Community) | 2.1.3 (`SELECT fractal_version();`) |
 | Edition reported by `fractal_edition()` | `Community` |
-| `fractalsql-druid-mcp` | 2.1.2 (`fractalsql-druid-mcp --version`) |
+| `fractalsql-druid-mcp` | 2.1.3 (`fractalsql-druid-mcp --version`) |
 | FractalSQL core inside the extension and `fractalsqld`, and the reasoning provider | see `include/common/JAVA_VERSION` |
 | Druid | built against 38, tested on 37 and 38 |
 

@@ -251,20 +251,6 @@ jobs:
           path: dist/packages
           merge-multiple: true
 
-      - name: Keep the former per-architecture names for this release
-        run: |
-          set -euo pipefail
-          # The packages are the same on every CPU, so they now carry no architecture in their names. Earlier releases'
-          # easy_install.sh and anyone's scripts fetch the old names from .../releases/latest/download/, so for 2.1.0 each
-          # package is also published under them. These copies are dropped in a later release.
-          cd dist/packages
-          for a in amd64 arm64; do
-            cp fractalsql-druid-linux.tar.gz "fractalsql-druid-linux-$a.tar.gz"
-            cp fractalsql-druid.deb "fractalsql-druid-$a.deb"
-            cp fractalsql-druid.rpm "fractalsql-druid-$a.rpm"
-            cp fractalsql-druid-macos.zip "fractalsql-druid-macos-$a.zip"
-          done
-
       - name: Stage easy_install.sh (version stamped) and SHA256SUMS
         run: |
           set -euo pipefail

@@ -333,14 +333,26 @@ final class Server {
         } finally {
             active.decrementAndGet();
             synchronized (inFlight) {
+                // The cancel mark goes with the in-flight entry on every exit
+                // path, not only on the one that reaches the completion check
+                // above. A call that leaves by an unexpected throw would
+                // otherwise leave its mark behind, and a later call from the
+                // same client reusing the request id would start out
+                // believing it had already been cancelled.
+                cancelled.remove(flight);
                 inFlight.remove(flight);
             }
         }
     }
 
+    /** The in-flight and cancelled registries are keyed by the flight key: the
+     *  client key and the request id together. The request id is the client's
+     *  own text and may hold any character, so the client key's length is
+     *  written first: the two parts are then recovered exactly, and no two
+     *  (client, request) pairs can name the same key. */
     private static String flight(String clientKey, String requestId)
     {
-        return clientKey + '\n' + requestId;
+        return clientKey.length() + ":" + clientKey + requestId;
     }
 
     /* Only a request in flight is remembered, so the set stays bounded. */

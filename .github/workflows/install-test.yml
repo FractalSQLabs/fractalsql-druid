@@ -187,7 +187,6 @@ jobs:
       matrix:
         include:
           - { arch: arm64, runner: macos-15,       java_home: JAVA_HOME_21_arm64 }
-          - { arch: amd64, runner: macos-15-intel, java_home: JAVA_HOME_21_X64 }
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4

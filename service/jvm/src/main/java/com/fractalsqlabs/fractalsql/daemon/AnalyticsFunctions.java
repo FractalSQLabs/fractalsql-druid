@@ -32,7 +32,7 @@ import java.util.Arrays;
 /** The stateless functions: series, geometry, optimisation, and the two informational ones. */
 final class AnalyticsFunctions {
 
-    private static final String VERSION = "2.1.2";
+    private static final String VERSION = "2.1.3";
     private static final int MAX_ASSETS = 8192;
     /** A fingerprint is reported as up to four characters a byte, inside a 16 MiB document. */
     private static final long FINGERPRINT_MAX_BITS = (16L * 1024 * 1024 - 4) / 4 * 8;

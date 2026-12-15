@@ -443,6 +443,7 @@ gate_29_mcp_mock() {
   [ -x mcp/fractalsql-druid-mcp ] || { fail "build the MCP server first (gate 12)"; return; }
   check "MCP against a stand-in Druid: every tool, then each way the engine or its proxy fails" python3 -I mcp/tests/mcp_mock_sweep.py mcp/fractalsql-druid-mcp
   check "MCP over HTTP: credential policy files in every shape, a hot reload, headers and body disagreeing, framing and limits" python3 -I mcp/tests/mcp_http_edges.py mcp/fractalsql-druid-mcp
+  check "MCP cancel scoping: a cancel from one client does not reach another client's call" python3 -I mcp/tests/mcp_cancel_scope.py mcp/fractalsql-druid-mcp
   check "MCP with auto_execute off on the node: running is refused, asking for the SQL is not" python3 -I mcp/tests/mcp_auto_execute_off.py mcp/fractalsql-druid-mcp
   check "MCP valid calls: each argument-dependent path in the adapters and the Druid client, against the stand-in Druid" python3 -I mcp/tests/mcp_valid_calls.py mcp/fractalsql-druid-mcp
   check "MCP to a Druid over TLS (certificate not checked, untrusted, trusted), a plain Druid on https, a reset connection, and error replies" python3 -I mcp/tests/mcp_druid_tls.py mcp/fractalsql-druid-mcp
@@ -579,6 +580,18 @@ gate_32_hardening() {
   done
   # A new function that changes state is named in two places; neither may be forgotten.
   check "the extension's permissions and the daemon's statement check list the same state-changing functions" python3 tests/check_function_lists.py .
+}
+
+gate_33_mcp_heap() {
+  # The MCP server is a JVM, so it cannot be run under valgrind: this is the Java
+  # side's leak check. The live heap (the heap after a forced collection) is taken
+  # before and after a fixed number of calls against the stand-in Druid, and it may
+  # not grow by more than the bound. A server that keeps what every call leaves
+  # behind grows with the call count; the class histogram, taken at both ends,
+  # names the class that grew.
+  have jcmd || { skip "jcmd is not available (a JDK, not a JRE, is needed to measure the heap)"; return; }
+  [ -x mcp/fractalsql-druid-mcp ] || { fail "build the MCP server first (gate 12)"; return; }
+  check "the MCP server's live heap does not grow over repeated calls" python3 -I mcp/tests/mcp_heap_growth.py mcp/fractalsql-druid-mcp
 }
 
 gate_35_stress() {
@@ -1390,6 +1403,7 @@ GATES=(
   "30 enterprise_edges malformed head files, bytes changed in the chain, a bad library or signature or temp dir or ledger path   ~90s"
   "31 enterprise_mock  the enterprise seam against a stand-in library: errors, counts out of range, missing parts   ~30s"
   "32 hardening        the extension, daemon, client and MCP server are plain Java   ~20s"
+  "33 mcp_heap         the MCP server's live heap does not grow over repeated calls   ~60s"
   "34 rss_growth       the daemon's resident size does not grow over repeated passes   ~90s"
   "35 stress           concurrent, mixed use of the daemon, with the answers checked   ~90s"
   "36 ledger_crash     the daemon killed while it writes: the chain is still sound   ~120s"
@@ -1652,6 +1666,12 @@ mode_profile() {
   check "the limit suite" python3 -I mcp/tests/mcp_audit_limits.py "$ART/mcp-time.sh"
   check "every tool against a stand-in Druid, healthy and failing" python3 -I mcp/tests/mcp_mock_sweep.py "$ART/mcp-time.sh"
   awk '/^[0-9]+$/ { n++; if ($1 > max) max = $1 } END { printf "      %d server runs, largest peak resident memory %.0f MiB\n", n, max / 1024 }' "$ART/mcp-rss.txt"
+  # The peak says how big the server got; this says whether it kept anything.
+  if have jcmd; then
+    check "the MCP server's live heap does not grow over repeated calls" python3 -I mcp/tests/mcp_heap_growth.py "$ROOT/mcp/fractalsql-druid-mcp"
+  else
+    echo "    (no jcmd: the MCP server's live heap is not measured)"
+  fi
 }
 
 case "$MODE" in

@@ -145,7 +145,6 @@ jobs:
       matrix:
         include:
           - { runner: macos-15,       java_home: JAVA_HOME_21_arm64 }
-          - { runner: macos-15-intel, java_home: JAVA_HOME_21_X64 }
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -166,7 +165,7 @@ jobs:
 
       - name: Extension and daemon gates
         # A short artifact directory: a Unix socket path is limited to 103 bytes here.
-        run: chmod +x build_test.sh && FSQL_TEST_DIR=/tmp/fsql-gates ./build_test.sh --no-docker --gate 01,02,03,04,06,11
+        run: chmod +x build_test.sh && FSQL_TEST_DIR=/tmp/fsql-gates ./build_test.sh --no-docker --gate 01,02,03,04,06,11,12,33
 
   stack:
     name: stack gates (Druid ${{ matrix.druid }}, Docker, mock provider)

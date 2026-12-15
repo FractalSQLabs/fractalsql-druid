@@ -75,7 +75,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
 ```
 
 ```
-[{"EXPR$0":"Community","EXPR$1":"2.1.2"}]
+[{"EXPR$0":"Community","EXPR$1":"2.1.3"}]
 ```
 
 > **No Python on your host?** The demo runner is a standard-library Python 3.8+
